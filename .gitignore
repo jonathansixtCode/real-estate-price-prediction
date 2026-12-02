@@ -1,0 +1,52 @@
+# Betriebssystem-Dateien
+.DS_Store
+.DS_Store?
+._*
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+
+# Editoren & IDEs
+.vscode/
+!.vscode/settings.json
+!.vscode/tasks.json
+!.vscode/launch.json
+!.vscode/extensions.json
+.idea/
+*.swp
+*.swo
+*~
+
+# Abhängigkeiten & Pakete
+node_modules/
+vendor/
+bower_components/
+
+# Build- & Kompilierungs-Ausgaben
+dist/
+build/
+out/
+target/
+*.o
+*.obj
+*.class
+*.exe
+*.dll
+*.so
+*.dylib
+
+# Logs & temporäre Dateien
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+*.tmp
+*.temp
+*.cache
+
+# Umgebungsvariablen & Geheimnisse (Sicherheit)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
