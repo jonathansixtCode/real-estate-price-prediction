@@ -13,8 +13,8 @@ from typing import Dict, List, Tuple, Optional
 import os
 import numpy as np
 import pandas as pd
+from sklearn.base import BaseEstimator, TransformerMixin
 from sklearn.preprocessing import RobustScaler
-from statsmodels.stats.outliers_influence import variance_inflation_factor
 
 
 ORDINAL_QUALITY_MAP: Dict[str, int] = {
@@ -56,6 +56,267 @@ GARAGE_FINISH_MAP: Dict[str, int] = {
 }
 
 
+def _variance_inflation_factors(frame: pd.DataFrame) -> List[float]:
+    values = frame.to_numpy(dtype=float)
+    centered = values - values.mean(axis=0)
+    norms = np.sqrt(np.sum(centered ** 2, axis=0))
+    constant = norms == 0
+    normalized = np.divide(
+        centered,
+        norms,
+        out=np.zeros_like(centered),
+        where=norms != 0,
+    )
+    correlations = normalized.T @ normalized
+    if np.any(constant):
+        return [float("inf") if is_constant else 1.0 for is_constant in constant]
+    rank = np.linalg.matrix_rank(correlations)
+    if rank < correlations.shape[0]:
+        for column_idx in range(correlations.shape[0] - 1, -1, -1):
+            without_column = np.delete(
+                np.delete(correlations, column_idx, axis=0),
+                column_idx,
+                axis=1,
+            )
+            if np.linalg.matrix_rank(without_column) == rank:
+                return [
+                    float("inf") if idx == column_idx else 1.0
+                    for idx in range(correlations.shape[0])
+                ]
+    try:
+        values = np.diag(np.linalg.inv(correlations)).tolist()
+    except np.linalg.LinAlgError:
+        return [float("inf") for _ in range(correlations.shape[0])]
+    return [float(vif) for vif in values]
+
+
+class LeakageSafeFeaturePreprocessor(BaseEstimator, TransformerMixin):
+    """Fit target encoding and all learned feature transforms on one training fold."""
+
+    def __init__(
+        self,
+        corr_threshold: float = 0.90,
+        vif_threshold: float = 10.0,
+        max_vif_cols: int = 80,
+        top_k: int = 60,
+        skew_threshold: float = 0.75,
+        target_col: str = "SalePrice",
+    ):
+        self.corr_threshold = corr_threshold
+        self.vif_threshold = vif_threshold
+        self.max_vif_cols = max_vif_cols
+        self.top_k = top_k
+        self.skew_threshold = skew_threshold
+        self.target_col = target_col
+
+    def fit(self, X: pd.DataFrame, y: pd.Series):
+        if not isinstance(X, pd.DataFrame):
+            raise TypeError("LeakageSafeFeaturePreprocessor requires a pandas DataFrame.")
+        if self.target_col in X.columns:
+            raise ValueError(f"Target column '{self.target_col}' must not be included in X.")
+        if y is None or len(y) != len(X):
+            raise ValueError("A target value is required for every training row.")
+
+        self.input_columns_ = [column for column in X.columns if column != "Id"]
+        X = X.reindex(columns=self.input_columns_)
+        y_values = np.asarray(y, dtype=float)
+        sale_prices = np.expm1(y_values)
+        area = (
+            X["GrLivArea"].replace(0, np.nan).to_numpy(dtype=float) * 0.092903
+            if "GrLivArea" in X.columns
+            else np.full(len(X), np.nan)
+        )
+        price_per_sqm = sale_prices / area
+        valid = np.isfinite(price_per_sqm)
+        price_per_sqm = np.where(valid, price_per_sqm, np.nan)
+        self.global_price_per_sqm_ = (
+            float(np.nanmedian(price_per_sqm)) if valid.any() else 1296.0
+        )
+
+        neighborhoods = (
+            X["Neighborhood"].to_numpy()
+            if "Neighborhood" in X.columns
+            else np.full(len(X), None, dtype=object)
+        )
+        self.neighborhood_price_per_sqm_ = {}
+        self._training_price_per_sqm_loo = np.full(len(X), self.global_price_per_sqm_)
+        neighborhood_series = pd.Series(neighborhoods)
+        for neighborhood, row_indices in neighborhood_series.groupby(
+            neighborhood_series, dropna=False
+        ).groups.items():
+            idx = np.asarray(list(row_indices), dtype=int)
+            group_values = price_per_sqm[idx]
+            group_values = group_values[np.isfinite(group_values)]
+            if len(group_values):
+                key = None if pd.isna(neighborhood) else neighborhood
+                self.neighborhood_price_per_sqm_[key] = float(np.median(group_values))
+            for row_idx in idx:
+                remaining = price_per_sqm[idx[idx != row_idx]]
+                remaining = remaining[np.isfinite(remaining)]
+                if len(remaining):
+                    self._training_price_per_sqm_loo[row_idx] = float(np.median(remaining))
+                else:
+                    global_remaining = np.delete(price_per_sqm, row_idx)
+                    global_remaining = global_remaining[np.isfinite(global_remaining)]
+                    self._training_price_per_sqm_loo[row_idx] = (
+                        float(np.median(global_remaining))
+                        if len(global_remaining)
+                        else 1296.0
+                    )
+
+        derived = self._derive(X, self._training_price_per_sqm_loo)
+        self._fit_feature_transforms(derived, y_values)
+        return self
+
+    def fit_transform(self, X: pd.DataFrame, y: pd.Series = None, **fit_params):
+        self.fit(X, y)
+        return self._training_features_.copy()
+
+    def transform(self, X: pd.DataFrame) -> pd.DataFrame:
+        if not hasattr(self, "selected_columns_"):
+            raise ValueError("The preprocessor must be fitted before transform.")
+        aligned = X.reindex(columns=self.input_columns_)
+        encoded = self._derive(aligned, self._encoded_neighborhood_values(aligned))
+        transformed = self._transform_features(encoded)
+        return transformed.reindex(columns=self.selected_columns_, fill_value=0.0)
+
+    def get_feature_names_out(self, input_features=None):
+        return np.asarray(self.selected_columns_, dtype=object)
+
+    def _encoded_neighborhood_values(self, X: pd.DataFrame) -> np.ndarray:
+        if "Neighborhood" not in X.columns:
+            return np.full(len(X), self.global_price_per_sqm_)
+        return np.asarray([
+            self.neighborhood_price_per_sqm_.get(
+                None if pd.isna(value) else value,
+                self.global_price_per_sqm_,
+            )
+            for value in X["Neighborhood"]
+        ], dtype=float)
+
+    def _derive(self, X: pd.DataFrame, encoded_target: np.ndarray) -> pd.DataFrame:
+        derived, _ = construct_derived_features(X)
+        derived["Neighborhood_Median_PricePerSqM"] = encoded_target
+        return derived
+
+    @staticmethod
+    def _apply_ordinal_maps(frame: pd.DataFrame) -> pd.DataFrame:
+        out = frame.copy()
+        qual_like_cols = [
+            c for c in out.columns
+            if any(token in c for token in [
+                "Qual", "Cond", "Exter", "BsmtQual", "BsmtCond", "HeatingQC",
+                "KitchenQual", "FireplaceQu", "GarageQual", "GarageCond", "PoolQC",
+            ])
+            and out[c].dtype == "object"
+        ]
+        for col in qual_like_cols:
+            out[col] = out[col].fillna("None").map(ORDINAL_QUALITY_MAP).fillna(0)
+        if "BsmtExposure" in out.columns and out["BsmtExposure"].dtype == "object":
+            out["BsmtExposure"] = out["BsmtExposure"].fillna("None").map(BASEMENT_EXPOSURE_MAP).fillna(0)
+        for col in ["BsmtFinType1", "BsmtFinType2"]:
+            if col in out.columns and out[col].dtype == "object":
+                out[col] = out[col].fillna("None").map(BASEMENT_FINISH_MAP).fillna(0)
+        if "GarageFinish" in out.columns and out["GarageFinish"].dtype == "object":
+            out["GarageFinish"] = out["GarageFinish"].fillna("None").map(GARAGE_FINISH_MAP).fillna(0)
+        return out
+
+    def _fit_feature_transforms(self, frame: pd.DataFrame, y_values: np.ndarray) -> None:
+        encoded = self._apply_ordinal_maps(frame)
+        self.numeric_columns_ = encoded.select_dtypes(include=[np.number]).columns.tolist()
+        self.numeric_medians_ = encoded[self.numeric_columns_].median().fillna(0.0)
+        encoded[self.numeric_columns_] = encoded[self.numeric_columns_].fillna(self.numeric_medians_)
+        self.skewed_columns_ = [
+            col for col in self.numeric_columns_
+            if encoded[col].min() >= 0 and abs(float(encoded[col].skew())) > self.skew_threshold
+        ]
+        encoded[self.skewed_columns_] = np.log1p(encoded[self.skewed_columns_])
+        self.categorical_columns_ = [
+            col for col in encoded.columns
+            if (
+                pd.api.types.is_object_dtype(encoded[col].dtype)
+                or pd.api.types.is_string_dtype(encoded[col].dtype)
+                or isinstance(encoded[col].dtype, pd.CategoricalDtype)
+            )
+        ]
+        self.categorical_levels_ = {
+            col: sorted(encoded[col].dropna().unique().tolist())
+            for col in self.categorical_columns_
+        }
+        encoded = pd.get_dummies(encoded, columns=self.categorical_columns_, drop_first=True)
+        self.encoded_columns_ = list(encoded.columns)
+        encoded = encoded.fillna(0.0)
+        self.scaler_ = RobustScaler()
+        self.scaler_.fit(encoded)
+        scaled = pd.DataFrame(
+            self.scaler_.transform(encoded),
+            columns=self.encoded_columns_,
+            index=encoded.index,
+        )
+        self.selected_columns_ = self._select_columns(scaled, y_values)
+        self._training_features_ = scaled.reindex(
+            columns=self.selected_columns_, fill_value=0.0
+        )
+
+    def _transform_features(self, frame: pd.DataFrame) -> pd.DataFrame:
+        encoded = self._apply_ordinal_maps(frame)
+        numeric_columns = [col for col in self.numeric_columns_ if col in encoded.columns]
+        encoded[numeric_columns] = encoded[numeric_columns].fillna(
+            self.numeric_medians_.reindex(numeric_columns)
+        )
+        for col in self.numeric_columns_:
+            if col not in encoded.columns:
+                encoded[col] = self.numeric_medians_.get(col, 0.0)
+        encoded[self.skewed_columns_] = np.log1p(
+            encoded[self.skewed_columns_].clip(lower=0)
+        )
+        for col in self.categorical_columns_:
+            if col in encoded.columns:
+                encoded[col] = pd.Categorical(
+                    encoded[col], categories=self.categorical_levels_[col], ordered=True
+                )
+        encoded = pd.get_dummies(encoded, columns=self.categorical_columns_, drop_first=True)
+        encoded = encoded.reindex(columns=self.encoded_columns_, fill_value=0.0)
+        encoded = encoded.fillna(0.0)
+        scaled = pd.DataFrame(
+            self.scaler_.transform(encoded),
+            columns=self.encoded_columns_,
+            index=encoded.index,
+        )
+        return scaled
+
+    def _select_columns(self, frame: pd.DataFrame, y_values: np.ndarray) -> List[str]:
+        remaining = frame.copy()
+        if remaining.shape[1] > 1:
+            correlations = remaining.corr().abs()
+            upper = correlations.where(
+                np.triu(np.ones(correlations.shape), k=1).astype(bool)
+            )
+            drop_cols = [
+                col for col in upper.columns
+                if any(upper[col] > self.corr_threshold)
+            ]
+            remaining = remaining.drop(columns=drop_cols, errors="ignore")
+
+        target = pd.Series(y_values, index=remaining.index)
+        if remaining.shape[1] > 2:
+            target_corr = remaining.apply(lambda col: abs(col.corr(target))).fillna(0.0)
+            candidates = target_corr.nlargest(self.max_vif_cols).index.tolist()
+            sub_frame = remaining[candidates].copy()
+            while sub_frame.shape[1] > 1:
+                vifs = _variance_inflation_factors(sub_frame)
+                max_vif = max(vifs)
+                if max_vif <= self.vif_threshold:
+                    break
+                drop_idx = int(np.argmax(vifs))
+                column = sub_frame.columns[drop_idx]
+                sub_frame = sub_frame.drop(columns=[column])
+                remaining = remaining.drop(columns=[column], errors="ignore")
+
+        scores = remaining.apply(lambda col: abs(col.corr(target))).fillna(0.0)
+        return scores.nlargest(min(self.top_k, remaining.shape[1])).index.tolist()
+
+
 def construct_derived_features(
     train_df: pd.DataFrame,
     test_df: Optional[pd.DataFrame] = None,
@@ -63,7 +324,8 @@ def construct_derived_features(
 ) -> Tuple[pd.DataFrame, Optional[pd.DataFrame]]:
     """
     Create domain-engineered features without data leakage.
-    Neighborhood price-per-sq-meter is computed strictly from `train_df`.
+    Training rows use leave-one-out neighborhood prices; test rows use the full
+    training-only neighborhood prices.
     """
     train_out = train_df.copy()
     test_out = test_df.copy() if test_df is not None else None
@@ -73,16 +335,43 @@ def construct_derived_features(
         if gr_liv is not None:
             sqm_area = gr_liv * 0.092903
             price_per_sqm = train_out[target_col] / sqm_area
+            values = price_per_sqm.to_numpy(dtype=float)
+            valid_values = values[np.isfinite(values)]
+            global_median = float(np.median(valid_values)) if len(valid_values) else 1296.0
             nbhd_medians = price_per_sqm.groupby(train_out["Neighborhood"]).median()
-            global_median = float(price_per_sqm.median())
+            neighborhoods = train_out["Neighborhood"].to_numpy()
+            train_encoding = np.full(len(train_out), global_median, dtype=float)
+            group_positions = pd.Series(neighborhoods).groupby(
+                pd.Series(neighborhoods), dropna=False
+            ).groups
+            for neighborhood, positions in group_positions.items():
+                indices = np.asarray(list(positions), dtype=int)
+                for position in indices:
+                    group_remaining = values[indices[indices != position]]
+                    group_remaining = group_remaining[np.isfinite(group_remaining)]
+                    if len(group_remaining):
+                        train_encoding[position] = float(np.median(group_remaining))
+                    else:
+                        global_remaining = np.delete(values, position)
+                        global_remaining = global_remaining[np.isfinite(global_remaining)]
+                        train_encoding[position] = (
+                            float(np.median(global_remaining))
+                            if len(global_remaining)
+                            else 1296.0
+                        )
         else:
             nbhd_medians = pd.Series(dtype=float)
             global_median = 1296.0
+            train_encoding = np.full(len(train_out), global_median, dtype=float)
     else:
         nbhd_medians = pd.Series(dtype=float)
         global_median = 1296.0
+        train_encoding = np.full(len(train_out), global_median, dtype=float)
 
-    def _apply_domain_features(df: pd.DataFrame) -> pd.DataFrame:
+    def _apply_domain_features(
+        df: pd.DataFrame,
+        target_encoding: Optional[np.ndarray] = None,
+    ) -> pd.DataFrame:
         out = df.copy()
 
         bsmt_sf = out["TotalBsmtSF"].fillna(0) if "TotalBsmtSF" in out.columns else 0
@@ -91,7 +380,9 @@ def construct_derived_features(
         out["GrLivArea_SqM"] = gr_liv_sf * 0.092903
         out["TotalSF_SqM"] = out["TotalSF"] * 0.092903
 
-        if "Neighborhood" in out.columns and len(nbhd_medians) > 0:
+        if target_encoding is not None and "Neighborhood" in out.columns:
+            out["Neighborhood_Median_PricePerSqM"] = target_encoding
+        elif "Neighborhood" in out.columns and len(nbhd_medians) > 0:
             out["Neighborhood_Median_PricePerSqM"] = (
                 out["Neighborhood"].map(nbhd_medians).fillna(global_median)
             )
@@ -138,7 +429,10 @@ def construct_derived_features(
 
         return out
 
-    train_engineered = _apply_domain_features(train_out)
+    train_engineered = _apply_domain_features(
+        train_out,
+        train_encoding if target_col in train_out.columns else None,
+    )
     test_engineered = _apply_domain_features(test_out) if test_out is not None else None
     return train_engineered, test_engineered
 
@@ -260,14 +554,7 @@ def select_features_pipeline(
         if len(vif_candidates) >= 2:
             sub_df = X_tr[vif_candidates].copy()
             while sub_df.shape[1] > 1:
-                arr = sub_df.to_numpy(dtype=float)
-                vifs = []
-                for i in range(arr.shape[1]):
-                    try:
-                        v = variance_inflation_factor(arr, i)
-                        vifs.append(np.inf if np.isnan(v) else v)
-                    except Exception:
-                        vifs.append(0.0)
+                vifs = _variance_inflation_factors(sub_df)
                 max_vif = max(vifs)
                 if max_vif > vif_threshold:
                     drop_idx = int(np.argmax(vifs))
@@ -344,13 +631,18 @@ def run_feature_engineering_pipeline(
     train_df = pd.read_csv(train_path)
     test_df = pd.read_csv(test_path) if os.path.exists(test_path) else None
 
-    train_eng, test_eng = construct_derived_features(train_df, test_df, target_col=target_col)
-    X_tr_enc, y_tr_log, X_te_enc = encode_and_transform_features(
-        train_eng, test_eng, target_col=target_col
+    if target_col not in train_df.columns:
+        raise ValueError(f"Target column '{target_col}' not found in training data.")
+    y_tr_log = pd.Series(
+        np.log1p(train_df[target_col].astype(float)),
+        index=train_df.index,
+        name=f"{target_col}_log",
     )
-    X_tr_sel, X_te_sel, _ = select_features_pipeline(
-        X_tr_enc, y_tr_log, X_te_enc, top_k=top_k
-    )
+    X_tr = train_df.drop(columns=[target_col, "Id"], errors="ignore")
+    X_te = test_df.drop(columns=["Id"], errors="ignore") if test_df is not None else None
+    preprocessor = LeakageSafeFeaturePreprocessor(top_k=top_k)
+    X_tr_sel = preprocessor.fit_transform(X_tr, y_tr_log)
+    X_te_sel = preprocessor.transform(X_te) if X_te is not None else None
 
     return save_processed_datasets(
         X_train_selected=X_tr_sel,

@@ -8,19 +8,20 @@
 
 ## 1. Overview & Objectives
 
-In Module 6, the top-performing regression model evaluated in Module 5 was packaged into a reproducible, production-ready inference pipeline and deployed to the cloud. The primary objective was to move beyond standalone scripts and expose the model through standardized interfaces both as a REST API for automated systems and as an interactive web application for end users such as real estate agents and prospective home buyers.
+In Module 6, the model selected by the deployment fallback was packaged into a reproducible inference bundle and deployment artifacts were prepared. The local bundle was not redeployed to the cloud in this reassessment. The primary objective was to expose the model through standardized interfaces both as a REST API for automated systems and as an interactive web application for end users such as real estate agents and prospective home buyers.
 
 ## 2. Model Packaging & Inference Pipeline (`src/deployment.py`)
 
 To guarantee consistent predictions without feature drift between training and production, all required artifacts were serialized into a self-contained model bundle (`models/ames_housing_bundle.joblib`).
 
-### 2.1 Production Model Specifications
+### 2.1 Reassessed Bundle Status
 
-* **Model Architecture:** `LGBMRegressor` (LightGBM)
-* **Number of Features:** $60$ selected and scaled features from Module 4 (`X_train_selected.csv`)
-* **Validation Performance (5-Fold CV RMSE on Log Scale):** $\text{RMSE}_{\log} = 0.13207$
-* **Out-of-Fold Residual Standard Deviation (Log Scale):** $\sigma_{\log} = 0.13210$
-* **Empirical 95% Residual Interval (Log Scale):** $[-0.30704,\; 0.24766]$
+* **Stored Model Architecture:** `RandomForestRegressor`, selected by the existing fallback because LightGBM and XGBoost are unavailable in this environment.
+* **Stored Feature Count:** $60$
+* **Fold-safe pooled OOF RMSE (`log1p`):** `0.15730`. This is the pooled out-of-fold RMSE stored by the bundle builder; Module 5 reports the mean of per-fold RMSE values (`0.1567` for Random Forest), so the aggregation differs.
+* **Updated calibration:** residual standard deviation `0.15734`; empirical 95% residual interval `[-0.33422, 0.29551]` on the log scale.
+* The earlier LightGBM `0.13207` baseline, residual calibration, and sample response were produced by the pre-fix pipeline and are not valid post-fix claims. The current local bundle and metadata have been rebuilt from raw augmented training data using fold-local cleaning, target encoding, imputation, scaling, and feature selection.
+* The bundle is local to this worktree. No live Render service was redeployed, and the notebook's local FastAPI smoke test was skipped because FastAPI/httpx are unavailable in the environment.
 
 ### 2.2 Calibrated Confidence & Prediction Intervals
 
@@ -47,9 +48,9 @@ All files generated for production inference and cloud deployment were organized
 | `app/Dockerfile`              | Container definition based on `python:3.10-slim` (including `libgomp1` for LightGBM) for portable containerized deployment.                                                        |
 | `app/render.yaml`             | Infrastructure-as-Code Blueprint defining the multi-service cloud deployment on Render.                                                                                                |
 
-## 4. Cloud Deployment & Live Testing Links
+## 4. Existing Cloud Links (Not Redeployed After the Fix)
 
-Both services were deployed via the Render Blueprint (`app/render.yaml`) directly from the GitHub repository (`jonathansixtCode/real-estate-price-prediction`, `main` branch) and verified in production.
+The links below refer to the prior Render deployment. They were not redeployed with the fold-safe Random Forest bundle in this work, so their live model and responses may still reflect the pre-fix LightGBM bundle.
 
 ### 4.1 Live URLs
 
@@ -68,9 +69,9 @@ Both services were deployed via the Render Blueprint (`app/render.yaml`) directl
 
 *(Note regarding the Cloud Free Tier: After periods of inactivity, free web instances spin down into sleep mode. The initial request after an idle period may therefore take approximately 30–60 seconds for a cold start.)*
 
-### 4.2 Verified API Test (`POST /predict`)
+### 4.2 Historical API Response (`POST /predict`)
 
-The live API was verified through the interactive Swagger UI (`/docs`):
+The following response was recorded from the prior deployment and is retained only as historical context; it does not verify the current local bundle:
 
 * **Sample Request (`POST /predict`):**
 

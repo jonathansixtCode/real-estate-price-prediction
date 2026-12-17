@@ -49,7 +49,7 @@ real-estate-price-prediction/
 │   └── engineered/              # Feature rankings, VIF diagnostics, and audit reports
 ├── figures/                     # EDA, cleaning, and multicollinearity visualizations
 ├── models/
-│   ├── ames_housing_bundle.joblib # Serialized LightGBM model, feature schema & residual quantiles
+│   ├── ames_housing_bundle.joblib # Serialized production model, feature schema & residual calibration
 │   └── model_metadata.json      # Model version, baseline metrics & feature schema
 ├── notebooks/
 │   ├── 1_data_generation.ipynb     # Module 1: Synthetic contextual feature generation
@@ -87,9 +87,9 @@ real-estate-price-prediction/
 | **1. Data Generation** | Business Understanding & Synthetic Data | Enriches the Kaggle Ames Housing dataset with **13 synthetic contextual features** (amenity distances, renovation history, days-on-market, mortgage rates, local price index, unemployment rate). Documented in `data_dictionary_synthetic_contextual_features.md`. |
 | **2. EDA** | Exploratory Data Analysis | Analyzes `SalePrice` skewness, neighborhood price tiers, structural correlations, and bivariate relationships (`figures/`). |
 | **3. Data Cleaning** | Preprocessing & Outlier Handling | Resolves structural vs. random missing values, standardizes categorical labels, and treats extreme outliers with documented before/after comparisons. |
-| **4. Feature Engineering** | Transformation & Selection | Constructs domain ratios (living area, property age, composite amenity score), applies `log1p` target transformation, checks multicollinearity (VIF), and selects the top **60 predictive features**. |
-| **5. Modeling & Evaluation** | Regression Benchmarking | Compares Linear/Ridge/Lasso, Random Forest, XGBoost, and **LightGBM** (`LGBMRegressor`) via 5-fold cross-validation (`RMSE`, `MAE`, `MAPE`, $R^2$) and residual diagnostics (Baseline 5-Fold CV `log1p` RMSE: `0.13207`). |
-| **6. Cloud Deployment** | FastAPI & Streamlit on Render | Packages the trained model bundle (`ames_housing_bundle.joblib`) into a REST API (`app/api.py`) and interactive Streamlit web app (`app/streamlit_app.py`), deployed via `app/render.yaml`. |
+| **4. Feature Engineering** | Transformation & Selection | Constructs domain features and applies fold-local target encoding, imputation, scaling, VIF filtering, and feature selection; exports full-training features for final train/test use. |
+| **5. Modeling & Evaluation** | Regression Benchmarking | Compares available linear, regularized, and tree models using 5-fold CV, with all learned preprocessing fitted within each training fold; summarizes updated scores and residual diagnostics in the Module 5 report. |
+| **6. Cloud Deployment** | FastAPI & Streamlit on Render | Packages the fold-safely evaluated production model (`ames_housing_bundle.joblib`) into a REST API (`app/api.py`) and interactive Streamlit web app (`app/streamlit_app.py`), deployed via `app/render.yaml`. |
 | **7. Model Monitoring** | Drift & Retraining Governance | Simulates weekly production batches, monitors feature drift (PSI, KS-test, Wasserstein distance) and rolling prediction error (`RMSE`/`MAE`), generates an HTML dashboard, and triggers automated retraining alerts when thresholds are breached. |
 | **8. Strategy & Reporting** | Pricing Recommendations & Synthesis | Translates model findings into tiered confidence pricing strategies, renovation ROI guidelines, and human-in-the-loop governance rules. |
 

@@ -1,11 +1,11 @@
 {
-  "bundle_path": "c:\\Users\\Jonathan\\Documents\\Development\\real-estate-price-prediction\\models\\ames_housing_bundle.joblib",
-  "model_type": "LGBMRegressor",
+  "bundle_path": "models/ames_housing_bundle.joblib",
+  "model_type": "RandomForestRegressor",
   "n_features": 60,
-  "cv_rmse_log": 0.13207,
-  "residual_std_log": 0.1321,
+  "cv_rmse_log": 0.1573,
+  "residual_std_log": 0.15734,
   "empirical_95_interval_log": [
-    -0.30704,
-    0.24766
+    -0.33422,
+    0.29551
   ]
 }

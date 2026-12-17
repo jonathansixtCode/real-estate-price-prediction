@@ -21,6 +21,12 @@ from sklearn.base import clone
 from sklearn.linear_model import LinearRegression, Ridge, Lasso
 from sklearn.ensemble import RandomForestRegressor
 from sklearn.metrics import mean_squared_error, mean_absolute_error, r2_score
+from sklearn.pipeline import Pipeline
+
+try:
+    from .feature_engineering import LeakageSafeFeaturePreprocessor
+except ImportError:
+    from feature_engineering import LeakageSafeFeaturePreprocessor
 
 try:
     from xgboost import XGBRegressor
@@ -140,6 +146,62 @@ def compute_regression_metrics(
     }
 
 
+def _clean_fold(
+    train_df: pd.DataFrame,
+    validation_df: Optional[pd.DataFrame] = None,
+) -> Tuple[pd.DataFrame, Optional[pd.DataFrame]]:
+    """Fit data-cleaning statistics on train_df and apply them to validation_df."""
+    try:
+        from .data_cleaning import (
+            fix_data_entry_errors,
+            handle_missing_values,
+            standardize_categorical_labels,
+            treat_outliers,
+        )
+    except ImportError:
+        from data_cleaning import (
+            fix_data_entry_errors,
+            handle_missing_values,
+            standardize_categorical_labels,
+            treat_outliers,
+        )
+
+    train = train_df.copy()
+    validation = validation_df.copy() if validation_df is not None else None
+    if "Id" not in train.columns:
+        train["Id"] = train.index
+    if validation is not None and "Id" not in validation.columns:
+        validation["Id"] = validation.index
+    if validation is None:
+        validation = pd.DataFrame(columns=train.columns)
+
+    train, validation, _ = standardize_categorical_labels(train, validation)
+    train, validation, _ = fix_data_entry_errors(train, validation)
+    train, validation, _ = handle_missing_values(train, validation)
+    train, validation, _, _ = treat_outliers(train, validation)
+    train = train.drop(columns="Id", errors="ignore")
+    validation = validation.drop(columns="Id", errors="ignore")
+    return train, validation if validation_df is not None else None
+
+
+def prepare_train_test_data(
+    X_train: pd.DataFrame,
+    y_log: pd.Series,
+    X_test: pd.DataFrame,
+) -> Tuple[pd.DataFrame, pd.Series, pd.DataFrame]:
+    """Clean the final training and test partitions using training-only statistics."""
+    train = X_train.copy()
+    train["SalePrice"] = np.expm1(np.asarray(y_log, dtype=float))
+    clean_train, clean_test = _clean_fold(train, X_test)
+    X_clean_train = clean_train.drop(columns=["SalePrice"])
+    y_clean_train = pd.Series(
+        np.log1p(clean_train["SalePrice"].to_numpy(dtype=float)),
+        index=X_clean_train.index,
+        name="SalePrice_log",
+    )
+    return X_clean_train, y_clean_train, clean_test
+
+
 def evaluate_models_cv(
     X: pd.DataFrame,
     y_log: pd.Series,
@@ -153,7 +215,8 @@ def evaluate_models_cv(
     Parameters
     ----------
     X : pd.DataFrame
-        Feature matrix (training set).
+        Raw training predictors, without the target column. Fold-fitted data cleaning,
+        target encoding, imputation, scaling, and feature selection are applied here.
     y_log : pd.Series
         Log1p-transformed target variable (`SalePrice`).
     models : dict, optional
@@ -175,23 +238,55 @@ def evaluate_models_cv(
     if models is None:
         models = get_candidate_models(random_state=random_state)
 
+    if "SalePrice" in X.columns:
+        raise ValueError("X must not contain SalePrice; pass it separately as y_log.")
+    if len(X) != len(y_log):
+        raise ValueError("X and y_log must contain the same number of rows.")
+    y_log = pd.Series(np.asarray(y_log, dtype=float), index=X.index, name="SalePrice_log")
+
     kf = KFold(n_splits=n_splits, shuffle=True, random_state=random_state)
     results_records = []
     oof_predictions: Dict[str, np.ndarray] = {}
     fitted_models: Dict[str, Any] = {}
+    raw_training = X.copy()
+    raw_training["SalePrice"] = np.expm1(np.asarray(y_log, dtype=float))
+    clean_full, _ = _clean_fold(raw_training)
+    X_full = clean_full.drop(columns=["SalePrice"])
+    y_full = pd.Series(
+        np.log1p(clean_full["SalePrice"].to_numpy(dtype=float)),
+        index=X_full.index,
+    )
+
+    fold_data = []
+    for train_idx, val_idx in kf.split(X):
+        fold_train, fold_val = _clean_fold(
+            raw_training.iloc[train_idx],
+            raw_training.iloc[val_idx].drop(columns=["SalePrice"]),
+        )
+        X_tr = fold_train.drop(columns=["SalePrice"])
+        y_tr = pd.Series(
+            np.log1p(fold_train["SalePrice"].to_numpy(dtype=float)),
+            index=X_tr.index,
+        )
+        X_val = fold_val.reindex(columns=X.columns)
+        y_val = y_log.iloc[val_idx]
+
+        preprocessor = LeakageSafeFeaturePreprocessor()
+        X_tr_processed = preprocessor.fit_transform(X_tr, y_tr)
+        X_val_processed = preprocessor.transform(X_val)
+        fold_data.append((train_idx, val_idx, X_tr_processed, y_tr, X_val_processed, y_val))
+
+    full_preprocessor = LeakageSafeFeaturePreprocessor()
+    full_features = full_preprocessor.fit_transform(X_full, y_full)
 
     for name, estimator in models.items():
         oof_pred = np.zeros(len(X), dtype=float)
         fold_metrics: List[Dict[str, float]] = []
 
-        for train_idx, val_idx in kf.split(X):
-            X_tr, X_val = X.iloc[train_idx], X.iloc[val_idx]
-            y_tr, y_val = y_log.iloc[train_idx], y_log.iloc[val_idx]
-
+        for _, val_idx, X_tr, y_tr, X_val, y_val in fold_data:
             model_clone = clone(estimator)
             model_clone.fit(X_tr, y_tr)
             preds = model_clone.predict(X_val)
-
             oof_pred[val_idx] = preds
             fold_metrics.append(compute_regression_metrics(y_val, preds))
 
@@ -212,7 +307,11 @@ def evaluate_models_cv(
 
         # Fit final estimator on full training data
         full_model = clone(estimator)
-        full_model.fit(X, y_log)
+        full_model.fit(full_features, y_full)
+        full_model = Pipeline([
+            ("features", full_preprocessor),
+            ("model", full_model),
+        ])
         fitted_models[name] = full_model
 
     summary_df = (
@@ -383,7 +482,7 @@ def plot_residual_diagnostics(
         x="Pred_Log",
         y="Residual_Log",
         scatter=False,
-        lowess=True,
+        lowess=False,
         color="#d95f02",
         line_kws={"linewidth": 2},
         ax=axes[0, 0],

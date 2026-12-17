@@ -15,9 +15,12 @@ import json
 import joblib
 import numpy as np
 import pandas as pd
-from sklearn.model_selection import KFold
-from sklearn.base import clone
 from sklearn.ensemble import RandomForestRegressor
+
+try:
+    from .modeling import evaluate_models_cv
+except ImportError:
+    from modeling import evaluate_models_cv
 
 try:
     from lightgbm import LGBMRegressor
@@ -89,13 +92,17 @@ def build_and_save_model_bundle(
     os.makedirs(artifact_dir, exist_ok=True)
     estimator = get_best_estimator(random_state=random_state)
 
-    kf = KFold(n_splits=n_splits, shuffle=True, random_state=random_state)
-    oof_preds = np.zeros(len(X_train), dtype=float)
-
-    for tr_idx, val_idx in kf.split(X_train):
-        m = clone(estimator)
-        m.fit(X_train.iloc[tr_idx], y_train_log.iloc[tr_idx])
-        oof_preds[val_idx] = m.predict(X_train.iloc[val_idx])
+    _, oof_predictions, fitted_models = evaluate_models_cv(
+        X=X_train,
+        y_log=y_train_log,
+        models={"Production model": estimator},
+        n_splits=n_splits,
+        random_state=random_state,
+    )
+    oof_preds = oof_predictions["Production model"]
+    fitted_pipeline = fitted_models["Production model"]
+    preprocessor = fitted_pipeline.named_steps["features"]
+    final_model = fitted_pipeline.named_steps["model"]
 
     residuals_log = np.asarray(y_train_log) - oof_preds
     residual_std_log = float(np.std(residuals_log, ddof=1))
@@ -103,13 +110,11 @@ def build_and_save_model_bundle(
     q_high_log = float(np.quantile(residuals_log, 0.975))
     cv_rmse_log = float(np.sqrt(np.mean(residuals_log ** 2)))
 
-    final_model = clone(estimator)
-    final_model.fit(X_train, y_train_log)
-
-    feature_names = list(X_train.columns)
-    feature_medians = X_train.median().to_dict()
-    feature_mins = X_train.min().to_dict()
-    feature_maxs = X_train.max().to_dict()
+    training_features = preprocessor._training_features_
+    feature_names = list(preprocessor.selected_columns_)
+    feature_medians = training_features.median().to_dict()
+    feature_mins = training_features.min().to_dict()
+    feature_maxs = training_features.max().to_dict()
 
     bundle = {
         "model": final_model,
@@ -126,9 +131,10 @@ def build_and_save_model_bundle(
 
     bundle_path = os.path.join(artifact_dir, bundle_filename)
     joblib.dump(bundle, bundle_path)
+    reported_bundle_path = os.path.relpath(bundle_path, os.getcwd()).replace(os.sep, "/")
 
     metadata = {
-        "bundle_path": bundle_path,
+        "bundle_path": reported_bundle_path,
         "model_type": bundle["model_type"],
         "n_features": len(feature_names),
         "cv_rmse_log": round(cv_rmse_log, 5),
@@ -193,7 +199,19 @@ def write_deployment_files(
     cloud dependencies (`requirements_deploy.txt`), `Dockerfile`, and `render.yaml`
     inside `output_dir` (default: `app`).
     """
-    os.makedirs(output_dir, exist_ok=True)
+    output_dir_path = os.path.abspath(output_dir)
+    project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+    relative_output_dir = os.path.relpath(output_dir_path, project_root)
+    if relative_output_dir == os.pardir or relative_output_dir.startswith(
+        os.pardir + os.sep
+    ):
+        raise ValueError("Deployment files must be written inside the project root.")
+    relative_output_dir = relative_output_dir.replace(os.sep, "/")
+    if not relative_output_dir or relative_output_dir == ".":
+        raise ValueError("Deployment files must be written to a project subdirectory.")
+    output_module = relative_output_dir.replace("/", ".")
+
+    os.makedirs(output_dir_path, exist_ok=True)
     created: Dict[str, str] = {}
 
     api_lines = [
@@ -309,7 +327,7 @@ def write_deployment_files(
         '    )',
         '    return ValuationResponse(**result)',
     ]
-    api_path = os.path.join(output_dir, "api.py")
+    api_path = os.path.join(output_dir_path, "api.py")
     with open(api_path, "w", encoding="utf-8") as f:
         f.write("\n".join(api_lines) + "\n")
     created["api.py"] = api_path
@@ -461,7 +479,7 @@ def write_deployment_files(
         '})',
         'st.bar_chart(range_df.set_index("Tier"))',
     ]
-    st_path = os.path.join(output_dir, "streamlit_app.py")
+    st_path = os.path.join(output_dir_path, "streamlit_app.py")
     with open(st_path, "w", encoding="utf-8") as f:
         f.write("\n".join(st_lines) + "\n")
     created["streamlit_app.py"] = st_path
@@ -477,7 +495,7 @@ def write_deployment_files(
         "scikit-learn>=1.4.0",
         "lightgbm>=4.3.0",
     ]) + "\n"
-    req_path = os.path.join(output_dir, "requirements_deploy.txt")
+    req_path = os.path.join(output_dir_path, "requirements_deploy.txt")
     with open(req_path, "w", encoding="utf-8") as f:
         f.write(reqs)
     created["requirements_deploy.txt"] = req_path
@@ -489,18 +507,18 @@ def write_deployment_files(
         "",
         "RUN apt-get update && apt-get install -y --no-install-recommends libgomp1 && rm -rf /var/lib/apt/lists/*",
         "",
-        f"COPY {output_dir}/requirements_deploy.txt ./requirements_deploy.txt",
+        f"COPY {relative_output_dir}/requirements_deploy.txt ./requirements_deploy.txt",
         "RUN pip install --no-cache-dir -r requirements_deploy.txt",
         "",
         "COPY src/ ./src/",
         "COPY models/ ./models/",
-        f"COPY {output_dir}/ ./{output_dir}/",
+        f"COPY {relative_output_dir}/ ./{relative_output_dir}/",
         "",
         "EXPOSE 8000 8501",
         "",
-        f'CMD ["uvicorn", "{output_dir}.api:app", "--host", "0.0.0.0", "--port", "8000"]',
+        f'CMD ["uvicorn", "{output_module}.api:app", "--host", "0.0.0.0", "--port", "8000"]',
     ]
-    docker_path = os.path.join(output_dir, "Dockerfile")
+    docker_path = os.path.join(output_dir_path, "Dockerfile")
     with open(docker_path, "w", encoding="utf-8") as f:
         f.write("\n".join(docker_lines) + "\n")
     created["Dockerfile"] = docker_path
@@ -512,7 +530,7 @@ def write_deployment_files(
         "    runtime: python",
         "    plan: free",
         "    buildCommand: pip install -r app/requirements_deploy.txt",
-        f"    startCommand: uvicorn {output_dir}.api:app --host 0.0.0.0 --port $PORT",
+        f"    startCommand: uvicorn {output_module}.api:app --host 0.0.0.0 --port $PORT",
         "    envVars:",
         "      - key: MODEL_BUNDLE_PATH",
         "        value: models/ames_housing_bundle.joblib",
@@ -524,14 +542,14 @@ def write_deployment_files(
         "    runtime: python",
         "    plan: free",
         "    buildCommand: pip install -r app/requirements_deploy.txt",
-        f"    startCommand: streamlit run {output_dir}/streamlit_app.py --server.port $PORT --server.address 0.0.0.0",
+        f"    startCommand: streamlit run {relative_output_dir}/streamlit_app.py --server.port $PORT --server.address 0.0.0.0",
         "    envVars:",
         "      - key: MODEL_BUNDLE_PATH",
         "        value: models/ames_housing_bundle.joblib",
         "      - key: PYTHONPATH",
         "        value: .",
     ]
-    render_path = os.path.join(output_dir, "render.yaml")
+    render_path = os.path.join(output_dir_path, "render.yaml")
     with open(render_path, "w", encoding="utf-8") as f:
         f.write("\n".join(render_lines) + "\n")
     created["render.yaml"] = render_path
@@ -545,21 +563,22 @@ def run_packaging_pipeline(
     output_dir: str = "app",
 ) -> Dict[str, Any]:
     """
-    End-to-end execution helper: loads selected features from `data/processed`,
+    End-to-end execution helper: loads raw augmented training data from `data/processed`,
     builds the serialized model bundle in `models/`, and writes `api.py`,
     `streamlit_app.py`, `Dockerfile`, `requirements_deploy.txt`, and `render.yaml`
     into `output_dir` (default: `app`).
     """
-    x_path = os.path.join(data_dir, "X_train_selected.csv")
-    y_path = os.path.join(data_dir, "y_train_log.csv")
-
-    if not os.path.exists(x_path) or not os.path.exists(y_path):
+    train_path = os.path.join(data_dir, "train_augmented.csv")
+    if not os.path.exists(train_path):
         raise FileNotFoundError(
-            f"Missing {x_path} or {y_path}. Run Module 4 first to export processed datasets."
+            f"Missing {train_path}. Run Module 1 to export the raw augmented training dataset."
         )
 
-    X_train = pd.read_csv(x_path)
-    y_train_log = pd.read_csv(y_path).squeeze()
+    train_df = pd.read_csv(train_path)
+    if "SalePrice" not in train_df.columns:
+        raise ValueError(f"Target column 'SalePrice' not found in {train_path}.")
+    y_train_log = pd.Series(np.log1p(train_df["SalePrice"].astype(float)))
+    X_train = train_df.drop(columns=["SalePrice", "Id"], errors="ignore")
 
     meta = build_and_save_model_bundle(
         X_train=X_train,

@@ -260,7 +260,7 @@ def compute_rolling_error_metrics(
 def evaluate_retraining_triggers(
     drift_df: pd.DataFrame,
     batch_metrics_df: pd.DataFrame,
-    baseline_rmse_log: float = 0.13207,
+    baseline_rmse_log: float,
     max_drifted_feature_share: float = 0.15,
     max_psi_threshold: float = 0.25,
     rmse_degradation_factor: float = 1.20,
@@ -414,7 +414,7 @@ def run_monitoring_pipeline(
 ) -> Dict[str, Any]:
     """
     End-to-end execution helper for Module 7:
-    1. Loads reference training features and the production LightGBM bundle
+    1. Loads reference training features and the production model bundle
     2. Simulates 8 weekly batches of incoming listings & realized closing prices
     3. Computes feature drift (KS, Wasserstein, PSI) comparing recent batches vs. training reference
     4. Tracks batch & rolling RMSE/MAE over time
@@ -433,7 +433,9 @@ def run_monitoring_pipeline(
     X_stream_source = pd.read_csv(x_test_path) if os.path.exists(x_test_path) else X_train
     bundle = joblib.load(bundle_path)
     feature_names: List[str] = bundle["feature_names"]
-    baseline_rmse_log = float(bundle.get("cv_rmse_log", 0.13207))
+    if "cv_rmse_log" not in bundle:
+        raise ValueError("The model bundle is missing its cross-validation RMSE baseline.")
+    baseline_rmse_log = float(bundle["cv_rmse_log"])
 
     stream_df = simulate_production_stream(
         X_base=X_stream_source,
@@ -483,7 +485,7 @@ def run_monitoring_pipeline(
     )
 
     audit_summary = {
-        "model_type": bundle.get("model_type", "LGBMRegressor"),
+        "model_type": bundle["model_type"],
         "baseline_cv_rmse_log": baseline_rmse_log,
         "n_monitored_features": len(feature_names),
         "n_drifted_features": int(drift_df["drift_detected"].sum()),
