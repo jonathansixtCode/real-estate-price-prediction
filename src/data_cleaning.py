@@ -252,7 +252,7 @@ def fix_data_entry_errors(
             "records_fixed": n_fix,
         })
 
-    # 2. Temporal consistency: YearRemodAdd < YearBuilt or YrSold < YearBuilt
+    # 2. Temporal consistency: YearRemodAdd < YearBuilt, YrSold < YearBuilt, and YearRemodAdd > YrSold
     for name, df in [("train", tr), ("test", te)]:
         if df.empty:
             continue
@@ -270,10 +270,15 @@ def fix_data_entry_errors(
                 df["YearRemodAdd"] < df["YearBuilt"], "YearBuilt"
             ]
 
+        mask_remod_future = df["YearRemodAdd"] > df["YrSold"]
+        n_remod_future = int(mask_remod_future.sum())
+        if n_remod_future > 0:
+            df.loc[mask_remod_future, "YearRemodAdd"] = df.loc[mask_remod_future, "YrSold"]
+
         error_logs.append({
-            "check": "Temporal logic (YearRemodAdd < YearBuilt / YrSold < YearBuilt)",
+            "check": "Temporal logic (YearRemodAdd < YearBuilt / YrSold < YearBuilt / YearRemodAdd > YrSold)",
             "split": name,
-            "records_fixed": n_remod + n_sold,
+            "records_fixed": n_remod + n_sold + n_remod_future,
         })
 
     # 3. Masonry veneer contradiction: MasVnrType present with MasVnrArea == 0
@@ -647,7 +652,14 @@ def run_module3_cleaning(
     # Generate diagnostic comparison figures
     figure_paths = generate_before_after_figures(raw_train, clean_train, missing_audit_df, figures_dir)
 
-    # Before/After Executive Summary Table
+    # Before/After Executive Summary Table (all counts/percentages computed dynamically)
+    grliv_skew_before = float(raw_train["GrLivArea"].skew())
+    grliv_skew_after = float(clean_train["GrLivArea"].skew())
+    grliv_skew_pct = (grliv_skew_after / grliv_skew_before - 1.0) * 100.0
+
+    lot_row = outlier_summary_df.loc[outlier_summary_df["feature"] == "LotArea"].iloc[0]
+    bsmt_row = outlier_summary_df.loc[outlier_summary_df["feature"] == "TotalBsmtSF"].iloc[0]
+
     summary_comparison = pd.DataFrame([
         {
             "Metric": "Training Rows",
@@ -665,7 +677,7 @@ def run_module3_cleaning(
             "Metric": "Total Missing Cells (Train / Test)",
             "Before Cleaning": f"{int(raw_train.isnull().sum().sum()):,} / {int(raw_test.isnull().sum().sum()):,}",
             "After Cleaning": f"{int(clean_train.isnull().sum().sum())} / {int(clean_test.isnull().sum().sum())}",
-            "Change / Notes": "100% resolved via structural None/0 + train-fit imputation",
+            "Change / Notes": "In-memory/CSV: literal 'None' for absent features (load with keep_default_na=False)",
         },
         {
             "Metric": "Exact / Primary-Key Duplicates",
@@ -687,15 +699,21 @@ def run_module3_cleaning(
         },
         {
             "Metric": "GrLivArea Max / Skewness (Train)",
-            "Before Cleaning": f"{raw_train['GrLivArea'].max():,.0f} / {raw_train['GrLivArea'].skew():.3f}",
-            "After Cleaning": f"{clean_train['GrLivArea'].max():,.0f} / {clean_train['GrLivArea'].skew():.3f}",
-            "Change / Notes": "Reduced skew by 24.5% after removing 2 leverage anomalies",
+            "Before Cleaning": f"{raw_train['GrLivArea'].max():,.0f} / {grliv_skew_before:.3f}",
+            "After Cleaning": f"{clean_train['GrLivArea'].max():,.0f} / {grliv_skew_after:.3f}",
+            "Change / Notes": f"Skew change: {grliv_skew_pct:.1f}% after removing {len(removed_outliers_df)} leverage anomalies",
         },
         {
-            "Metric": "LotArea Max / Skewness (Train)",
-            "Before Cleaning": f"{raw_train['LotArea'].max():,.0f} / {raw_train['LotArea'].skew():.3f}",
-            "After Cleaning": f"{clean_train['LotArea'].max():,.0f} / {clean_train['LotArea'].skew():.3f}",
-            "Change / Notes": "Capped at 99.5th percentile (8 train, 2 test records)",
+            "Metric": "LotArea Max / Skewness (Train, post-drop2 base)",
+            "Before Cleaning": f"{lot_row['train_max_before']:,.0f} / {lot_row['train_skew_before']:.3f}",
+            "After Cleaning": f"{lot_row['train_max_after']:,.0f} / {lot_row['train_skew_after']:.3f}",
+            "Change / Notes": f"Capped at 99.5th pct ({lot_row['upper_threshold']:,.2f}): {int(lot_row['train_capped_rows'])} train, {int(lot_row['test_capped_rows'])} test rows",
+        },
+        {
+            "Metric": "TotalBsmtSF Max / Skewness (Train, post-drop2 base)",
+            "Before Cleaning": f"{bsmt_row['train_max_before']:,.0f} / {bsmt_row['train_skew_before']:.3f}",
+            "After Cleaning": f"{bsmt_row['train_max_after']:,.0f} / {bsmt_row['train_skew_after']:.3f}",
+            "Change / Notes": f"Capped at 99.5th pct ({bsmt_row['upper_threshold']:,.2f}): {int(bsmt_row['train_capped_rows'])} train, {int(bsmt_row['test_capped_rows'])} test rows",
         },
     ])
 

@@ -61,6 +61,9 @@ def load_augmented_data(
     test_df = pd.read_csv(test_file) if test_file.exists() else pd.DataFrame()
 
     train_df["LogSalePrice"] = np.log1p(train_df["SalePrice"])
+    n_remod_after_sale = int((train_df["YearRemodAdd"] > train_df["YrSold"]).sum())
+    if n_remod_after_sale > 0:
+        logger.info(f"Note: {n_remod_after_sale} training record(s) have YearRemodAdd > YrSold; clipping YearsSinceRemod at 0 for EDA.")
     train_df["PropertyAge"] = (train_df["YrSold"] - train_df["YearBuilt"]).clip(lower=0)
     train_df["YearsSinceRemod"] = (train_df["YrSold"] - train_df["YearRemodAdd"]).clip(lower=0)
     train_df["PricePerSqFt"] = train_df["SalePrice"] / train_df["GrLivArea"]
@@ -210,6 +213,26 @@ def compare_stratified_price_patterns(df: pd.DataFrame) -> Dict[str, Any]:
     return results
 
 
+def summarize_missing_values(train_df: pd.DataFrame, test_df: pd.DataFrame, top_n: int = 12) -> pd.DataFrame:
+    """Summarize missing value counts and percentages across train and test datasets."""
+    rows = []
+    derived_cols = {"LogSalePrice", "PropertyAge", "YearsSinceRemod", "PricePerSqFt", "renovation_type_clean", "AgeCohort"}
+    cols = [c for c in train_df.columns if c not in derived_cols]
+    for col in cols:
+        tr_na = int(train_df[col].isna().sum())
+        te_na = int(test_df[col].isna().sum()) if (not test_df.empty and col in test_df.columns) else 0
+        if tr_na > 0 or te_na > 0:
+            rows.append({
+                "Column": col,
+                "Train_Missing": tr_na,
+                "Train_Pct": round(tr_na / len(train_df) * 100, 2),
+                "Test_Missing": te_na,
+                "Test_Pct": round(te_na / len(test_df) * 100, 2) if not test_df.empty else 0.0,
+            })
+    summary = pd.DataFrame(rows).sort_values(["Train_Missing", "Test_Missing"], ascending=False).reset_index(drop=True)
+    return summary.head(top_n)
+
+
 def check_multicollinearity(df: pd.DataFrame) -> Tuple[pd.DataFrame, pd.DataFrame]:
     """
     Identify high pairwise correlations (|r| >= 0.70) and compute Intercept-Adjusted
@@ -239,6 +262,9 @@ def check_multicollinearity(df: pd.DataFrame) -> Tuple[pd.DataFrame, pd.DataFram
         "mortgage_rate_pct", "local_price_index", "unemployment_rate_pct",
     ]
     vif_input = df[vif_features].dropna()
+    n_dropped = len(df) - len(vif_input)
+    if n_dropped > 0:
+        logger.info(f"VIF calculation dropped {n_dropped} row(s) with missing values (e.g., GarageYrBlt = NaN for homes without a garage).")
     X_const = sm.add_constant(vif_input)
 
     vif_rows = []
@@ -336,11 +362,13 @@ def generate_eda_figures(df: pd.DataFrame, output_dir: str = "figures") -> List[
     fig, ax = plt.subplots(figsize=(13, 6))
     sns.boxplot(
         data=df, x="Neighborhood", y=df["SalePrice"] / 1000.0,
-        order=nb_order, palette="viridis", fliersize=2.5, ax=ax
+        hue="Neighborhood", order=nb_order, hue_order=nb_order,
+        palette="viridis", legend=False, fliersize=2.5, ax=ax
     )
     ax.axhline(df["SalePrice"].median() / 1000.0, color=PALETTE_ACCENT, linestyle="--", linewidth=1.3,
                label=f"Citywide Median (${df['SalePrice'].median():,.0f})")
-    ax.set_xticklabels(ax.get_xticklabels(), rotation=45, ha="right")
+    ax.tick_params(axis="x", rotation=45)
+    plt.setp(ax.get_xticklabels(), ha="right")
     ax.set_xlabel("Ames Neighborhood (Ordered by Median Sale Price)")
     ax.set_ylabel("Sale Price ($ Thousands)")
     ax.set_title("Figure 3: Sale Price Distribution Across All 25 Ames Neighborhoods", fontsize=12, fontweight="bold")
@@ -356,8 +384,9 @@ def generate_eda_figures(df: pd.DataFrame, output_dir: str = "figures") -> List[
     bldg_order = df.groupby("BldgType")["SalePrice"].median().sort_values(ascending=False).index
     sns.boxplot(
         data=df, x="BldgType", y=df["SalePrice"] / 1000.0,
-        order=bldg_order, palette=[PALETTE_PRIMARY, PALETTE_SECONDARY, PALETTE_TEAL, "#7570B3", PALETTE_ACCENT],
-        ax=axes[0]
+        hue="BldgType", order=bldg_order, hue_order=bldg_order,
+        palette=[PALETTE_PRIMARY, PALETTE_SECONDARY, PALETTE_TEAL, "#7570B3", PALETTE_ACCENT],
+        legend=False, ax=axes[0]
     )
     axes[0].set_title("Sale Price by Building Type (BldgType)", fontweight="bold")
     axes[0].set_xlabel("Building Type")
@@ -365,7 +394,7 @@ def generate_eda_figures(df: pd.DataFrame, output_dir: str = "figures") -> List[
 
     sns.boxplot(
         data=df, x="AgeCohort", y=df["SalePrice"] / 1000.0,
-        palette="Blues_r", ax=axes[1]
+        hue="AgeCohort", palette="Blues_r", legend=False, ax=axes[1]
     )
     axes[1].set_title("Sale Price Depreciation Across Property Age Cohorts", fontweight="bold")
     axes[1].set_xlabel("Property Age at Time of Sale")
@@ -378,46 +407,57 @@ def generate_eda_figures(df: pd.DataFrame, output_dir: str = "figures") -> List[
     plt.close(fig)
     saved_paths.append(p4)
 
-    # --- Figure 5: Bivariate Relationships & Outlier Leverage (Area, Amenities, Renovation) ---
-    fig, axes = plt.subplots(1, 3, figsize=(15.5, 4.8))
+    # --- Figure 5: Bivariate Relationships & Outlier Leverage (Area, Distance, Amenities, Renovation) ---
+    fig, axes = plt.subplots(2, 2, figsize=(14.5, 9.8))
 
     normal_mask = df["GrLivArea"] <= 4000
-    axes[0].scatter(df.loc[normal_mask, "GrLivArea"], df.loc[normal_mask, "SalePrice"] / 1000.0,
-                    alpha=0.45, s=18, color=PALETTE_PRIMARY, label="Standard (<= 4,000 sq ft)")
-    axes[0].scatter(df.loc[~normal_mask, "GrLivArea"], df.loc[~normal_mask, "SalePrice"] / 1000.0,
-                    alpha=0.95, s=65, color=PALETTE_ACCENT, marker="D", label="Extreme Area (> 4,000 sq ft)")
+    axes[0, 0].scatter(df.loc[normal_mask, "GrLivArea"], df.loc[normal_mask, "SalePrice"] / 1000.0,
+                       alpha=0.45, s=18, color=PALETTE_PRIMARY, label="Standard (<= 4,000 sq ft)")
+    axes[0, 0].scatter(df.loc[~normal_mask, "GrLivArea"], df.loc[~normal_mask, "SalePrice"] / 1000.0,
+                       alpha=0.95, s=65, color=PALETTE_ACCENT, marker="D", label="Extreme Area (> 4,000 sq ft)")
     sns.regplot(data=df.loc[normal_mask], x="GrLivArea", y=df.loc[normal_mask, "SalePrice"] / 1000.0,
-                scatter=False, color=PALETTE_TEAL, ax=axes[0])
+                scatter=False, color=PALETTE_TEAL, ax=axes[0, 0])
     offsets = {524: (-36, 8), 1299: (-42, 8), 692: (-45, 5), 1183: (8, -10)}
     for _, row in df.loc[~normal_mask].iterrows():
         rid = int(row["Id"])
         dx, dy = offsets.get(rid, (-32, 6))
-        axes[0].annotate(f"ID {rid}", (row["GrLivArea"], row["SalePrice"] / 1000.0),
-                         xytext=(dx, dy), textcoords="offset points", fontsize=8, fontweight="bold", color=PALETTE_ACCENT)
-    axes[0].set_title("A. SalePrice vs. Above-Grade Living Area", fontweight="bold")
-    axes[0].set_xlabel("GrLivArea (sq ft)")
-    axes[0].set_ylabel("Sale Price ($ Thousands)")
-    axes[0].legend(fontsize=8)
+        axes[0, 0].annotate(f"ID {rid}", (row["GrLivArea"], row["SalePrice"] / 1000.0),
+                            xytext=(dx, dy), textcoords="offset points", fontsize=8, fontweight="bold", color=PALETTE_ACCENT)
+    axes[0, 0].set_title("A. SalePrice vs. Above-Grade Living Area", fontweight="bold")
+    axes[0, 0].set_xlabel("GrLivArea (sq ft)")
+    axes[0, 0].set_ylabel("Sale Price ($ Thousands)")
+    axes[0, 0].legend(fontsize=8)
 
-    sc = axes[1].scatter(df["amenity_composite_score"], df["SalePrice"] / 1000.0,
-                         c=df["OverallQual"], cmap="viridis", alpha=0.65, s=20)
+    r_school = df["distance_to_school_km"].corr(df["SalePrice"])
+    axes[0, 1].scatter(df["distance_to_school_km"], df["SalePrice"] / 1000.0,
+                       alpha=0.45, s=18, color=PALETTE_SECONDARY)
+    sns.regplot(data=df, x="distance_to_school_km", y=df["SalePrice"] / 1000.0,
+                scatter=False, color=PALETTE_ACCENT, ax=axes[0, 1])
+    axes[0, 1].set_title(f"B. SalePrice vs. Distance to School (r = {r_school:+.3f})", fontweight="bold")
+    axes[0, 1].set_xlabel("Distance to Nearest School (km)")
+    axes[0, 1].set_ylabel("Sale Price ($ Thousands)")
+
+    sc = axes[1, 0].scatter(df["amenity_composite_score"], df["SalePrice"] / 1000.0,
+                            c=df["OverallQual"], cmap="viridis", alpha=0.65, s=20)
     sns.regplot(data=df, x="amenity_composite_score", y=df["SalePrice"] / 1000.0,
-                scatter=False, color=PALETTE_ACCENT, ax=axes[1])
-    cbar = plt.colorbar(sc, ax=axes[1])
+                scatter=False, color=PALETTE_ACCENT, ax=axes[1, 0])
+    cbar = plt.colorbar(sc, ax=axes[1, 0])
     cbar.set_label("OverallQual (1-10)")
-    axes[1].set_title("B. SalePrice vs. Amenity Accessibility Score", fontweight="bold")
-    axes[1].set_xlabel("Amenity Composite Score (0-100)")
-    axes[1].set_ylabel("Sale Price ($ Thousands)")
+    r_amen = df["amenity_composite_score"].corr(df["SalePrice"])
+    axes[1, 0].set_title(f"C. SalePrice vs. Amenity Accessibility Score (r = {r_amen:+.3f})", fontweight="bold")
+    axes[1, 0].set_xlabel("Amenity Composite Score (0-100)")
+    axes[1, 0].set_ylabel("Sale Price ($ Thousands)")
 
     reno_order = ["None", "Cosmetic", "Kitchen_Bath", "Major_Structural"]
     sns.boxplot(data=df, x="renovation_type_clean", y=df["SalePrice"] / 1000.0,
-                order=reno_order, palette="Set2", ax=axes[2])
-    axes[2].set_title("C. SalePrice by Synthetic Renovation Tier", fontweight="bold")
-    axes[2].set_xlabel("Renovation Type")
-    axes[2].set_ylabel("Sale Price ($ Thousands)")
-    axes[2].tick_params(axis="x", rotation=15)
+                hue="renovation_type_clean", order=reno_order, hue_order=reno_order,
+                palette="Set2", legend=False, ax=axes[1, 1])
+    axes[1, 1].set_title("D. SalePrice by Synthetic Renovation Tier", fontweight="bold")
+    axes[1, 1].set_xlabel("Renovation Type")
+    axes[1, 1].set_ylabel("Sale Price ($ Thousands)")
+    axes[1, 1].tick_params(axis="x", rotation=15)
 
-    plt.suptitle("Figure 5: Key Bivariate Drivers, Spatial Trade-Offs & Structural Outliers", fontsize=13, fontweight="bold", y=1.02)
+    plt.suptitle("Figure 5: Key Bivariate Drivers, Amenity Distances & Structural Outliers", fontsize=13, fontweight="bold", y=1.01)
     plt.tight_layout()
     p5 = str(out_path / "fig5_bivariate_relationships.png")
     plt.savefig(p5, bbox_inches="tight")
@@ -448,6 +488,12 @@ def generate_eda_figures(df: pd.DataFrame, output_dir: str = "figures") -> List[
     axes[1].set_xscale("log")
     axes[1].set_xlabel("Variance Inflation Factor (VIF, Log Scale)")
     axes[1].set_title("B. Intercept-Adjusted VIF Diagnostics (Top 14 Features)", fontweight="bold")
+    axes[1].text(
+        0.98, 0.22,
+        "Note: amenity score is a linear\ncombination of the 3 distances\n(finite VIF only due to rounding).",
+        transform=axes[1].transAxes, ha="right", va="bottom", fontsize=7.5,
+        bbox=dict(boxstyle="round,pad=0.35", facecolor="#fff7ed", edgecolor=PALETTE_ACCENT, alpha=0.9),
+    )
     axes[1].legend(loc="lower right")
 
     plt.suptitle("Figure 6: Multicollinearity Audit — Structural, Spatial & Macroeconomic Clusters", fontsize=13, fontweight="bold", y=1.02)
@@ -469,6 +515,7 @@ def run_module2_eda(
     """Execute complete Module 2 EDA pipeline using relative paths."""
     train_df, test_df = load_augmented_data(train_path, test_path)
     dist_results = analyze_distributions_and_outliers(train_df)
+    missing_summary = summarize_missing_values(train_df, test_df)
     all_corr, synth_corr = compute_correlations(train_df)
     strat_results = compare_stratified_price_patterns(train_df)
     high_pairs, vif_df = check_multicollinearity(train_df)
@@ -479,6 +526,7 @@ def run_module2_eda(
         "train_shape": train_df.shape,
         "test_shape": test_df.shape,
         "distributions": dist_results,
+        "missing_summary": missing_summary,
         "all_correlations": all_corr,
         "synthetic_correlations": synth_corr,
         "stratified_patterns": strat_results,

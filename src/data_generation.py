@@ -12,9 +12,7 @@ All random operations use a fixed seed (seed=42) for bit-for-bit reproducibility
 """
 
 import os
-import sys
 import math
-import random
 import logging
 from typing import Dict, Any, Tuple
 import numpy as np
@@ -29,32 +27,34 @@ except ImportError:
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("Module1_DataGeneration")
 
+# Realistic distance baselines (km): central/higher-tier neighborhoods tend to sit closer
+# to core amenities, while outer/lower-density zones sit farther away.
 NEIGHBORHOOD_BASELINES: Dict[str, Dict[str, float]] = {
-    "OldTown": {"school": 0.60, "hospital": 0.85, "transit": 0.25},
-    "BrkSide": {"school": 0.80, "hospital": 1.10, "transit": 0.30},
-    "SWISU":   {"school": 1.20, "hospital": 3.20, "transit": 0.20},
-    "Crawfor": {"school": 1.40, "hospital": 2.50, "transit": 0.40},
-    "IDOTRR":  {"school": 0.90, "hospital": 1.50, "transit": 0.30},
-    "Edwards": {"school": 1.10, "hospital": 3.00, "transit": 0.35},
-    "CollgCr": {"school": 1.30, "hospital": 4.20, "transit": 0.40},
-    "NAmes":   {"school": 0.70, "hospital": 2.20, "transit": 0.35},
-    "NWAmes":  {"school": 0.95, "hospital": 2.80, "transit": 0.45},
-    "Sawyer":  {"school": 1.15, "hospital": 3.60, "transit": 0.50},
-    "SawyerW": {"school": 1.50, "hospital": 4.50, "transit": 0.55},
-    "Gilbert": {"school": 1.80, "hospital": 4.80, "transit": 0.85},
-    "NridgHt": {"school": 1.90, "hospital": 4.90, "transit": 0.90},
-    "NoRidge": {"school": 2.10, "hospital": 4.60, "transit": 0.95},
-    "Somerst": {"school": 1.60, "hospital": 3.90, "transit": 0.65},
-    "StoneBr": {"school": 2.50, "hospital": 5.50, "transit": 1.20},
-    "Timber":  {"school": 3.20, "hospital": 6.20, "transit": 1.50},
-    "Mitchel": {"school": 2.40, "hospital": 5.10, "transit": 1.10},
-    "ClearCr": {"school": 2.20, "hospital": 4.40, "transit": 1.00},
-    "Veenker": {"school": 1.70, "hospital": 3.80, "transit": 0.80},
-    "BrDale":  {"school": 1.10, "hospital": 2.60, "transit": 0.40},
-    "NPkVill": {"school": 1.05, "hospital": 2.50, "transit": 0.38},
-    "Blmngtn": {"school": 1.75, "hospital": 4.30, "transit": 0.75},
-    "Blueste": {"school": 1.35, "hospital": 3.40, "transit": 0.45},
-    "MeadowV": {"school": 2.60, "hospital": 5.40, "transit": 1.15},
+    "OldTown": {"school": 0.85, "hospital": 1.30, "transit": 0.30},
+    "BrkSide": {"school": 0.95, "hospital": 1.60, "transit": 0.35},
+    "SWISU":   {"school": 1.00, "hospital": 2.10, "transit": 0.25},
+    "Crawfor": {"school": 0.90, "hospital": 1.80, "transit": 0.40},
+    "IDOTRR":  {"school": 1.35, "hospital": 2.40, "transit": 0.55},
+    "Edwards": {"school": 1.25, "hospital": 2.30, "transit": 0.45},
+    "CollgCr": {"school": 0.95, "hospital": 2.50, "transit": 0.45},
+    "NAmes":   {"school": 1.15, "hospital": 2.20, "transit": 0.45},
+    "NWAmes":  {"school": 1.05, "hospital": 2.35, "transit": 0.50},
+    "Sawyer":  {"school": 1.30, "hospital": 2.80, "transit": 0.55},
+    "SawyerW": {"school": 1.10, "hospital": 2.70, "transit": 0.50},
+    "Gilbert": {"school": 1.20, "hospital": 3.10, "transit": 0.65},
+    "NridgHt": {"school": 0.75, "hospital": 1.90, "transit": 0.38},
+    "NoRidge": {"school": 0.85, "hospital": 2.05, "transit": 0.42},
+    "Somerst": {"school": 0.80, "hospital": 1.85, "transit": 0.35},
+    "StoneBr": {"school": 0.90, "hospital": 2.10, "transit": 0.45},
+    "Timber":  {"school": 1.15, "hospital": 2.60, "transit": 0.55},
+    "Mitchel": {"school": 1.65, "hospital": 3.50, "transit": 0.80},
+    "ClearCr": {"school": 1.45, "hospital": 3.20, "transit": 0.75},
+    "Veenker": {"school": 0.95, "hospital": 2.25, "transit": 0.48},
+    "BrDale":  {"school": 1.40, "hospital": 2.70, "transit": 0.60},
+    "NPkVill": {"school": 1.25, "hospital": 2.50, "transit": 0.50},
+    "Blmngtn": {"school": 0.90, "hospital": 2.15, "transit": 0.42},
+    "Blueste": {"school": 1.20, "hospital": 2.55, "transit": 0.52},
+    "MeadowV": {"school": 2.20, "hospital": 4.60, "transit": 1.15},
 }
 
 MACRO_BY_YEAR: Dict[int, Dict[str, float]] = {
@@ -95,15 +95,15 @@ def generate_contextual_features(df: pd.DataFrame, seed: int = 42) -> pd.DataFra
     rng = np.random.default_rng(seed)
     if FAKER_AVAILABLE:
         fake = Faker("en_US")
-        Faker.seed(seed)
+        fake.seed_instance(seed)
         contractor_pool = [fake.company() for _ in range(25)]
     else:
         contractor_pool = FALLBACK_CONTRACTORS
 
     records = []
-    for idx, row in df.iterrows():
+    for _, row in df.iterrows():
         nb = str(row.get("Neighborhood", "NAmes"))
-        base = NEIGHBORHOOD_BASELINES.get(nb, {"school": 1.50, "hospital": 3.50, "transit": 0.60})
+        base = NEIGHBORHOOD_BASELINES.get(nb, {"school": 1.30, "hospital": 2.80, "transit": 0.55})
 
         # 1. Spatial distances & composite score
         d_school = float(np.clip(base["school"] + rng.normal(0.0, 0.12), 0.20, 5.00))
@@ -180,14 +180,39 @@ def generate_contextual_features(df: pd.DataFrame, seed: int = 42) -> pd.DataFra
 
 def validate_synthetic_data(df: pd.DataFrame) -> Dict[str, Any]:
     """Runs integrity and range sanity checks on the augmented dataset."""
+    structural_null_cols = ("renovation_type", "renovation_contractor", "renovation_permit_id")
+    required_cols = [c for c in SYNTHETIC_COLUMNS if c not in structural_null_cols]
+    missing_required = int(df[required_cols].isna().sum().sum())
+    assert missing_required == 0, f"Found {missing_required} missing values in required synthetic columns!"
+
     missing = int(df[SYNTHETIC_COLUMNS].isna().sum().sum())
-    assert missing == 0, f"Found {missing} missing values in synthetic columns!"
     assert (df["distance_to_school_km"].between(0.20, 5.00)).all(), "School distance out of range"
     assert (df["distance_to_hospital_km"].between(0.50, 8.00)).all(), "Hospital distance out of range"
     assert (df["distance_to_transit_km"].between(0.08, 2.50)).all(), "Transit distance out of range"
     assert (df["amenity_composite_score"].between(25.0, 98.0)).all(), "Amenity score out of range"
     assert (df["days_on_market"].between(3, 365)).all(), "Days on market out of range"
-    assert (df["renovation_cost_usd"] >= 0.0).all(), "Negative renovation cost found"
+    assert (df["renovation_cost_usd"].between(0.0, 125000.0)).all(), "Renovation cost out of range"
+    assert (df["mortgage_rate_pct"].between(4.10, 6.90)).all(), "Mortgage rate out of range"
+    assert (df["local_price_index"].between(90.0, 105.5)).all(), "Local price index out of range"
+    assert (df["unemployment_rate_pct"].between(3.40, 6.70)).all(), "Unemployment rate out of range"
+
+    renovated = df[df["has_renovation"] == 1]
+    assert (renovated["renovation_cost_usd"].between(2500.0, 125000.0)).all(), "Renovated cost out of range"
+    for col in structural_null_cols:
+        bad = int((renovated[col].isna() | (renovated[col].astype(str) == "None")).sum())
+        assert bad == 0, f"Found {bad} missing/None values in {col} for renovated homes!"
+
+    unrenovated = df[df["has_renovation"] == 0]
+    assert (unrenovated["renovation_cost_usd"] == 0.0).all(), "Non-zero cost for unrenovated homes"
+    for col in structural_null_cols:
+        unexpected = int((unrenovated[col].notna() & (unrenovated[col].astype(str) != "None")).sum())
+        assert unexpected == 0, f"Found {unexpected} unexpected non-None values in {col} for unrenovated homes!"
+
+    corr_amenity = None
+    if "SalePrice" in df.columns:
+        corr_amenity = round(float(df["amenity_composite_score"].corr(df["SalePrice"])), 3)
+        if corr_amenity <= 0:
+            logger.warning(f"Amenity score correlation with SalePrice is non-positive ({corr_amenity}).")
 
     return {
         "rows": int(len(df)),
@@ -196,10 +221,15 @@ def validate_synthetic_data(df: pd.DataFrame) -> Dict[str, Any]:
         "renovation_rate_pct": round(float(df["has_renovation"].mean() * 100), 2),
         "avg_dom": round(float(df["days_on_market"].mean()), 2),
         "avg_amenity_score": round(float(df["amenity_composite_score"].mean()), 2),
+        "corr_amenity_saleprice": corr_amenity,
     }
 
 
-def run_module_1(data_dir: str = "data", output_dir: str = "data/processed", seed: int = 42) -> Tuple[pd.DataFrame, pd.DataFrame]:
+def run_module_1(
+    data_dir: str = "data",
+    output_dir: str = "data/processed",
+    seed: int = 42,
+) -> Tuple[pd.DataFrame, pd.DataFrame]:
     """Executes Module 1 synthetic data generation and validation for train and test splits."""
     os.makedirs(output_dir, exist_ok=True)
     train_path = os.path.join(data_dir, "train.csv")

@@ -2,85 +2,81 @@
 
 ## 1. Overview & Dataset Dimensions
 
-In Module 3, the augmented datasets (`train_augmented.csv` and `test_augmented.csv`) were cleaned and preprocessed via the `dc.run_module3_cleaning(...)` pipeline. All statistical thresholds (imputation values, winsorization caps) were derived strictly from the training data and subsequently applied to the test set to prevent data leakage.
+In Module 3, the updated Module 1 augmented datasets (`train_augmented.csv` and `test_augmented.csv`) were cleaned and preprocessed via `src/data_cleaning.py` (`run_module3_cleaning(...)`) and `notebooks/3_data_cleaning.ipynb`. All statistical thresholds (imputation medians/modes, winsorization caps) were fitted strictly on the training set and applied to the test set to prevent data leakage.
 
-| Metric                                    | Train (Before) | Train (After) | Test (Before) | Test (After) | Change / Notes                        |
-| :---------------------------------------- | :------------- | :------------ | :------------ | :----------- | :------------------------------------ |
-| **Row Count ($n$)**               | 1,460          | 1,458         | 1,459         | 1,459        | -2 outliers removed from Train        |
-| **Column Count**                    | 88             | 88            | 87            | 87           | All features preserved                |
-| **Missing Values (Cells)**          | 9,824          | 0             | 9,978         | 0            | 100% resolved                         |
-| **Exact / ID / Feature Duplicates** | 0              | 0             | 0             | 0            | No duplicates found                   |
-| **Standardized Categories (Cells)** | —             | 4,233         | —            | 4,215        | Spelling & labels unified             |
-| **Corrected Logic Errors**          | —             | > 0           | —            | > 0          | Invalid years & inconsistencies fixed |
-| **Winsorized Values**               | —             | 16            | —            | 5            | `LotArea` & `TotalBsmtSF` capped  |
+| Metric | Train (Before) | Train (After) | Test (Before) | Test (After) | Change / Notes |
+| :--- | :---: | :---: | :---: | :---: | :--- |
+| **Row Count ($n$)** | 1,460 | 1,458 | 1,459 | 1,459 | `-2` leverage outliers removed from Train only |
+| **Column Count** | 94 | 94 | 93 | 93 | All structural + 13 synthetic features preserved |
+| **Missing Values (Cells)** | 9,824 | 0* | 9,978 | 0* | 100% resolved (`keep_default_na=False` on CSV reload) |
+| **Exact / ID / Feature Duplicates** | 0 | 0 | 0 | 0 | No duplicates found |
+| **Standardized Categories (Cells)** | — | 4,233 | — | 4,215 | Canonical naming & typos unified |
+| **Deterministic Logic Fixes (Checks)** | — | 3 | — | 7 | Temporal, typo, masonry & phantom-garage fixes |
+| **Winsorized Values** | — | 16 (`8 + 8`) | — | 12 (`1 + 11`) | `LotArea` & `TotalBsmtSF` capped at train 99.5th pct |
+
+*\*CSV-Reload Technical Note:* Structural absence is stored in-memory and in raw CSV as the literal string `"None"`. When reloaded via default `pandas.read_csv()` (`keep_default_na=True`), Pandas parses `"None"` back into `NaN` (`8,794` cells in `train_cleaned.csv`, `8,922` in `test_cleaned.csv`). Use `keep_default_na=False` to preserve literal `"None"` tokens (verified `0` empty cells), or re-apply `.fillna("None")` in downstream pipelines (Module 4 already handles this explicitly for ordinal columns).
 
 ---
 
 ## 2. Detailed Cleaning Steps
 
-### 2.1 Duplicate Check
+### 2.1 Duplicate Audit
+* **Exact rows, duplicate `Id`s, and feature-level duplicates:** `0` found in both `train` and `test`.
 
-* **Exact duplicates, duplicate `Id`s, and feature duplicates:** **0** duplicates were found in either dataset. No rows had to be dropped due to redundancy.
+### 2.2 Categorical Standardization (`4,233` train / `4,215` test cells)
 
-### 2.2 Categorical Standardization
+| Column | Rule / Standardization | Train Modified | Test Modified |
+| :--- | :--- | ---: | ---: |
+| `Exterior1st` | Harmonize siding codes across `Exterior1st` / `Exterior2nd` | 206 | 205 |
+| `Exterior2nd` | Fix Ames typos (`Brk Cmn`→`BrkComm`, `CmentBd`→`CemntBd`, `Wd Shng`→`WdShing`) | 302 | 318 |
+| `MSZoning` | Remove parenthetical suffix (`C (all)` → `C`) | 10 | 15 |
+| `BldgType` | Expand dwelling codes to readable canonical labels (`1Fam`→`SingleFamily`, `2fmCon`→`TwoFamilyConversion`, `Duplex`→`Duplex`, `Twnhs`→`TownhouseInside`, `TwnhsE`→`TownhouseEnd`) — no classes merged | 1,460 | 1,459 |
+| `HouseStyle` | Standardize story-style naming (`1.5Fin`→`1.5StoryFin`, `SFoyer`→`SplitFoyer`, `SLvl`→`SplitLevel`, etc.) | 1,460 | 1,459 |
+| `renovation_type` | Normalize underscore formatting (`Kitchen_Bath`→`KitchenBath`, `Major_Structural`→`MajorStructural`) | 795 | 759 |
 
-Inconsistent spellings, whitespace, and divergent abbreviations were unified across numerous categorical variables (totaling **4,233 cells** in Train and **4,215 cells** in Test):
+### 2.3 Deterministic Logic & Data-Entry Error Fixes
 
-* **Exterior Covering (`Exterior1st` & `Exterior2nd`):** Standardized inconsistent labels (e.g., `Wd Shng` $\rightarrow$ `WdShing`, `Brk Cmn` $\rightarrow$ `BrkComm`, `CmentBd` $\rightarrow$ `CemntBd`).
-* **Zoning, Building Type & Style:** Standardized `MSZoning` (`C (all)` $\rightarrow$ `C`), `BldgType` (`Twnhs` $\rightarrow$ `TwnhsE` / `Duplex`, etc.), and `HouseStyle`.
-* **Augmented Features:** Cleaned and unified category labels in `renovation_type`.
+| Check | Train Fixed | Test Fixed | Details |
+| :--- | ---: | ---: | :--- |
+| `GarageYrBlt > 2010` | 0 | 1 | Typo `2207` → `2007` (`Id 2593`) |
+| Temporal logic (`YearRemodAdd < YearBuilt`, `YrSold < YearBuilt`, `YearRemodAdd > YrSold`) | 1 | 4 | Train: `Id 524` (`YearRemodAdd=2008 > YrSold=2007`, also removed as outlier below). Test: `1`× `YearRemodAdd < YearBuilt`, `1`× `YrSold < YearBuilt` (`Id 2550`), `2`× `YearRemodAdd > YrSold` (`Id 2296`, `Id 2550`) |
+| `MasVnrType` non-null when `MasVnrArea == 0` | 2 | 1 | Set to structural `"None"` |
+| Phantom detached garage (`GarageType` set, area/cars/yr all `NaN`) | 0 | 1 | Set `GarageType` to structural `"None"` (`Id 2577`) |
 
-### 2.3 Deterministic Logic & Data Entry Errors
+Post-cleaning assertions confirm `0` remaining temporal inversions and `0` impossible garage years in both splits.
 
-Impossible or contradictory feature combinations were corrected using deterministic rules:
-
-* **Implausible Construction Years (`GarageYrBlt > 2010`):** A typo in the test set (`2207`) was corrected to `2007`.
-* **Temporal Inconsistencies (`YearRemodAdd < YearBuilt`, `YrSold < YearBuilt`):** Two cases with contradictory year entries in the test set were resolved.
-* **Masonry Veneer (`MasVnrType` & `MasVnrArea`):** Resolved inconsistencies between zero area (`0`) and a specified veneer type (and vice versa).
-* **Incomplete Garage & Basement Records:** Isolated records where individual sub-attributes were populated despite the absence of a garage or basement (or vice versa) were aligned for consistency.
-
-### 2.4 Missing Value Treatment (Imputation)
-
-All **9,824** missing values in the training set and **9,978** missing values in the test set were completely resolved:
-
-1. **Structural Absence (Domain-Based):**
-   * Missing values indicating the physical absence of a property feature were explicitly encoded: `'None'` for categorical features (e.g., `PoolQC`, `MiscFeature`, `Alley`, `Fence`, `FireplaceQu`, `GarageType`, `BsmtQual`, `MasVnrType`, `renovation_type`), `'NoPermit'` for missing building permits, and `0` for numerical area/count features (`GarageYrBlt`, `GarageArea`, `GarageCars`, `MasVnrArea`, basement areas/bathrooms).
-2. **Statistical Imputation (Derived from Train Set):**
-   * **Grouped Median:** `LotFrontage` was imputed using the median of the respective `Neighborhood` calculated on the training set.
-   * **Mode Imputation (Most Frequent Value in Train):** Isolated true missing values in categorical variables were replaced with the training mode:
-     * `Electrical`: `'SBrkr'`
-     * `MSZoning`: `'RL'`
-     * `Functional`: `'Typ'`
-     * `Utilities`: `'AllPub'`
-     * `Exterior1st` & `Exterior2nd`: `'VinylSd'`
-     * `KitchenQual`: `'TA'`
-     * `SaleType`: `'WD'`
+### 2.4 Missing Value Treatment (Leakage-Free Imputation)
+1. **Context-aware partial repairs:** Populate missing `PoolQC`, `MasVnrType`, basement, and garage attributes using training modes (or `YearBuilt` for missing `GarageYrBlt` when a garage exists).
+2. **Structural absence encoding:**
+   * Categorical (`PoolQC`, `MiscFeature`, `Alley`, `Fence`, `MasVnrType`, `FireplaceQu`, garage/basement categoricals, `renovation_type`, `renovation_contractor`) → `"None"`.
+   * `renovation_permit_id` → `"NoPermit"`.
+   * Numeric (`MasVnrArea`, basement SF/baths, `GarageCars`, `GarageArea`, `GarageYrBlt`) → `0.0`.
+   * *Modeling Note (`GarageYrBlt = 0.0`):* Used as a structural sentinel for the `81` training homes without a garage; tree models handle this cleanly, while linear/scaled models in Module 4 must account for it (e.g., via garage presence flags / age derivation).
+3. **Statistical imputation (fit on train only):**
+   * `LotFrontage`: `Neighborhood`-stratified median (global median fallback).
+   * Remaining categorical columns (`Electrical`, `MSZoning`, `Functional`, `Utilities`, `Exterior1st`, `Exterior2nd`, `KitchenQual`, `SaleType`): training mode.
+   * Remaining numeric columns: training median.
 
 ---
 
 ## 3. Outlier Treatment & Skewness Reduction
 
-### 3.1 Removal of Extreme Outliers (Train)
+### 3.1 Removal of Extreme Leverage Outliers (Train Only)
+* **Criterion:** `GrLivArea > 4,000` sq ft AND `SalePrice < $300,000`.
+* **Removed:** `Id 524` (`Edwards`, `4,676` sq ft, `$184,750`, `Partial`) and `Id 1299` (`Edwards`, `5,642` sq ft, `$160,000`, `Partial`). Valid luxury estates (`Id 692`, `Id 1183` in `NoRidge`) are retained.
+* **Impact:** `GrLivArea` max dropped from `5,642` to `4,476` sq ft; skewness dropped from `1.367` to `1.011` (**`-26.0%`**).
 
-* **Criterion:** Living area `GrLivArea > 4,000` sq ft paired with a low sale price (`SalePrice < 300,000`).
-* **Affected Records:** 2 partial-sale outliers in `Edwards` (`Id 524` and `Id 1299`).
-* **Impact:** The maximum `GrLivArea` in Train dropped from **5,642** to **4,476**, reducing skewness from **1.367** to **1.011** (-26.0%).
+### 3.2 Winsorization (Training-Set 99.5th Percentile, Post-Outlier-Removal Base `n = 1,458`)
 
-### 3.2 Winsorization (99.5th Percentile of Train Set)
+| Feature | Upper Cap (99.5th Pct) | Train Capped | Test Capped | Train Max (Before → After) | Train Skew (Before → After) | Test Max (Before → After) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `LotArea` | `53,192.80` | 8 | 1 | `215,245` → `53,192.80` | `12.574` → `3.814` | `56,600` → `53,192.80` |
+| `TotalBsmtSF` | `2,374.33` | 8 | 11 | `3,206` → `2,374.33` | `0.512` → `0.307` | `5,095` → `2,374.33` |
 
-To mitigate extreme area values without discarding additional observations, `LotArea` and `TotalBsmtSF` were capped at the 99.5th percentile of the training data:
-
-| Feature                   | Cap Value (99.5th Percentile) | Capped Rows (Train) | Capped Rows (Test) | Train Skewness (Before $\rightarrow$ After) |
-| :------------------------ | :---------------------------- | :------------------ | :----------------- | :-------------------------------------------- |
-| **`LotArea`**     | 53,192.80                     | 8                   | 1–2\*             | 12.574 $\rightarrow$ 3.814                  |
-| **`TotalBsmtSF`** | 2,374.33                      | 8                   | 4                  | Significantly reduced                         |
-
-*\*Documentation note: In the notebook output, the summary comparison table and the detailed audit log report slightly different figures for `LotArea` (12.208 vs. 12.574 for initial skewness, and 2 vs. 1 capped row in the test set).*
+*(Note: Both before/after comparisons above consistently use the `n = 1,458` post-leverage-removal training base; raw pre-removal `LotArea` skewness on `n = 1,460` was `12.208`, and raw `TotalBsmtSF` max was `6,110` sq ft due to `Id 1299`.)*
 
 ---
 
-## 4. Quality Assurance & Modeling Readiness
-
-* **Zero Missing Values & Consistent Data Types:** Both datasets are free of `NaN` values and ready for encoding and scaling in Module 4.
-* **Data Leakage Prevention:** All imputation statistics (medians, modes) and winsorization thresholds were computed strictly on the cleaned training set.
-* **Improved Distributions:** Removing the 2 partial-sale outliers and winsorizing extreme lot and basement areas substantially reduced right-skewness in key numerical predictors, benefiting linear models and distance-based algorithms in particular.
+## 4. Quality Assurance & Downstream Verification
+* Saved artifacts: `data/processed/train_cleaned.csv` (`1,458 × 94`), `data/processed/test_cleaned.csv` (`1,459 × 93`), and 3 before/after diagnostic plots in `figures/`.
+* Module 1 data integrity verified post-cleaning: `25` unique `Faker` contractors preserved in `train_cleaned.csv` and `corr(amenity_composite_score, SalePrice) = +0.1456`.
