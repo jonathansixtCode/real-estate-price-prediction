@@ -1,71 +1,73 @@
 # Module 4 Summary: Feature Engineering, Transformation & Selection
 
 ## 1. Overview & Objectives
-The primary objective of **Module 4** is to transform the cleaned Ames Housing datasets (`train_cleaned.csv` and `test_cleaned.csv` from Module 3) into a model-ready feature matrix without introducing **data leakage**. All statistical parameters (medians, skewness thresholds, scaling factors, and selection rankings) are fitted strictly on the training set and subsequently applied to the test set.
+The primary objective of **Module 4** is to transform the cleaned Ames Housing datasets (`train_cleaned.csv` and `test_cleaned.csv` from Module 3) into a model-ready, leakage-free feature matrix via `src/feature_engineering.py` (`LeakageSafeFeaturePreprocessor`) and `notebooks/4_Feature_Engineering.ipynb`. All learned parameters (target-encoding medians, numeric imputation medians, skewness selection, categorical levels, `RobustScaler`, correlation/VIF pruning, and feature selection) are fitted **strictly on the training split**.
 
-* **Input Datasets:**
-  * **Training Set:** 1,458 rows $\times$ 94 columns (8,794 missing values, primarily representing structural absences such as `No Pool` or `No Garage`).
-  * **Test Set:** 1,459 rows $\times$ 93 columns (8,922 missing values).
+* **Input Datasets (loaded with `keep_default_na=False`):**
+  * **Training Set:** `1,458` rows × `94` columns
+  * **Test Set:** `1,459` rows × `93` columns
+* **Excluded Operational Metadata / ID Columns:** `Id`, `renovation_contractor`, and `renovation_permit_id` (explicitly dropped prior to encoding to prevent high-cardinality overfitting).
+* **Final Exported Matrices (`data/processed/`):** `X_train_selected.csv` (`1,458 × 60`), `y_train_log.csv` (`1,458`), and `X_test_selected.csv` (`1,459 × 60`).
+* **Audit Artifacts (`data/engineered/`):** `module4_audit_report.json`, `feature_selection_ranking.csv`, and `vif_analysis.csv`.
+* **Cross-Validation Note:** The exported CSVs are for final training/inspection only. During cross-validation (Module 5), `LeakageSafeFeaturePreprocessor` is re-fitted inside every fold on that fold's training rows only.
 
 ---
 
-## 2. Domain-Driven Feature Construction
-Using `fe.construct_derived_features()`, **16 domain-specific features** were engineered to capture physical property attributes, temporal depreciation, spatial valuation, and non-linear quality interactions:
+## 2. Domain-Driven Feature Construction (`17` Derived Features)
+Using `construct_derived_features()`, **17 domain-specific features** are created:
 
 ### A. Area & Spatial Valuation Metrics
-* **`TotalSF`:** Combined total living area (`TotalBsmtSF` + `1stFlrSF` + `2ndFlrSF`).
-* **`GrLivArea_SqM` & `TotalSF_SqM`:** Metric conversions of above-grade and total square footage ($1\text{ sq ft} = 0.092903\text{ m}^2$).
-* **`Neighborhood_Median_PricePerSqM`:** Out-of-fold/train-only median price per square meter grouped by `Neighborhood` (overall median: **$\$1,296.40/\text{m}^2$**), providing a strong spatial baseline without leaking target values.
+* **`TotalSF`:** `GrLivArea + TotalBsmtSF`
+* **`GrLivArea_SqM` & `TotalSF_SqM`:** Metric conversions (`1 sq ft = 0.092903 m²`)
+* **`Neighborhood_Median_PricePerSqM`:** Leave-one-out median price per square meter by `Neighborhood` on training rows (full training median on validation/test; global median fallback: **`$1,292.90/m²`**).
 
-### B. Property Age & Renovation Indicators
-* **`PropertyAge`:** Age of the house at the time of sale (`YrSold - YearBuilt`; mean: **36.6 years**).
-* **`YearsSinceRemodel`:** Time elapsed since the last remodeling (`YrSold - YearRemodAdd`; mean: **23.0 years**).
-* **`GarageAge`:** Age of the garage (`YrSold - GarageYrBlt`; mean: **31.4 years**).
-* **`IsNewBuild`:** Binary indicator flagging newly constructed homes (`YearBuilt == YrSold`; **11.0%** of training properties).
-* **`IsRenovated`:** Binary indicator for properties modified after initial construction (`YearRemodAdd > YearBuilt`; **55.0%** of training properties).
-* **`RemodelSpanYears`:** Duration between original construction and remodeling (`YearRemodAdd - YearBuilt`).
+### B. Property Age, Garage & Renovation Indicators
+* **`PropertyAge`:** `(YrSold - YearBuilt).clip(lower=0)`
+* **`IsNewBuild`:** Binary indicator for `PropertyAge <= 2` (`13.8%` of training homes)
+* **`YearsSinceRemodel`:** `(YrSold - YearRemodAdd).clip(lower=0)`
+* **`IsRenovated`:** Binary indicator for `YearRemodAdd > YearBuilt` (`47.7%` of training homes)
+* **`RemodelSpanYears`:** `(YearRemodAdd - YearBuilt).clip(lower=0)`
+* **`HasGarage`:** Binary indicator (`1` if `GarageYrBlt > 0`, `0` otherwise)
+* **`GarageAge`:** `(YrSold - GarageYrBlt).clip(lower=0)` when `HasGarage == 1`, else `0.0`. Module 3's sentinel `GarageYrBlt = 0.0` (81 garageless homes) is converted back to `NaN` so median imputation prevents extreme year-0 distortion in linear models.
 
-### C. Amenities, Ratios & Interaction Terms
-* **`TotalBathrooms`:** Weighted sum of full and half bathrooms across basement and above-grade levels ($\text{Full} + 0.5 \times \text{Half}$; mean: **2.21 bathrooms**).
-* **`TotalPorchSF`:** Aggregated area of open porch, enclosed porch, 3-season porch, and screen porch spaces.
-* **`LivingToLotRatio`:** Ratio of above-grade living area to total lot area (`GrLivArea / LotArea`), measuring land-use density.
-* **`AmenityProximityScore`:** Composite index reflecting proximity to desirable or undesirable external conditions (`Condition1`, `Condition2`, and neighborhood characteristics).
-* **`Qual_x_TotalSF` & `Qual_x_GrLivArea`:** Multiplicative interaction terms combining `OverallQual` with total and above-grade living areas to capture compounding valuation effects.
-
----
-
-## 3. Data Transformation & Encoding Pipeline
-To satisfy linear and distance-based model assumptions while preserving ordinal hierarchies, the following preprocessing transformations are applied:
-
-1. **Target & Skewness Normalization:**
-   * Applied $\log(1 + x)$ (`log1p`) transformation to the target variable `SalePrice` to correct right-skewness and stabilize variance.
-   * Applied `log1p` transformation to all numeric predictors exhibiting high skewness ($|\text{skew}| > 0.75$, calculated exclusively on the training set).
-2. **Ordinal Encoding:**
-   * Mapped **20 ordinal quality and condition variables** (e.g., `ExterQual`, `BsmtQual`, `KitchenQual`, `FireplaceQu`, `GarageQual`) to explicit integer scales (`0 = None/Missing` up to `5 = Excellent`) to preserve natural rank ordering.
-3. **Nominal One-Hot Encoding:**
-   * Applied One-Hot Encoding (`drop_first=True` / aligned columns) to remaining nominal categorical features, ensuring identical feature schemas across train and test splits.
-4. **Outlier-Resistant Scaling:**
-   * Standardized continuous numerical predictors using `RobustScaler` (centering on the median and scaling by the Interquartile Range, $\text{IQR}$), minimizing sensitivity to residual housing market outliers.
+### C. Functional Amenities, Ratios & Interaction Terms
+* **`TotalBathrooms`:** `FullBath + 0.5 * HalfBath + BsmtFullBath + 0.5 * BsmtHalfBath`
+* **`TotalPorchSF`:** Sum of `OpenPorchSF`, `EnclosedPorch`, `3SsnPorch`, `ScreenPorch`, and `WoodDeckSF`
+* **`LivingToLotRatio`:** `GrLivArea / LotArea` (zero-safe)
+* **`InteriorAmenityCount`:** `Fireplaces + GarageCars + TotalBathrooms` *(renamed from `AmenityProximityScore` to avoid confusion with Module 1's spatial `amenity_composite_score`)*
+* **`Qual_x_TotalSF` & `Qual_x_GrLivArea`:** Multiplicative quality-by-area interaction terms
 
 ---
 
-## 4. Multicollinearity Reduction & Hybrid Feature Selection
-To prevent overfitting and eliminate redundant predictors in the expanded feature space, a three-stage reduction pipeline is executed:
+## 3. Encoding, Skewness Normalization & Scaling
 
-1. **Pairwise Correlation Filtering:**
-   * Removed highly collinear features exceeding a Pearson correlation threshold of $|r| > 0.90$ (retaining the feature with stronger target correlation).
-2. **Iterative Variance Inflation Factor (VIF) Pruning:**
-   * Iteratively dropped predictors with $\text{VIF} > 10.0$ to resolve multi-feature linear dependencies.
-3. **Hybrid Importance Ranking (Top-60 Selection):**
-   * Ranked surviving features using a composite score combining:
-     * **Random Forest Feature Importance** (non-linear tree-based splits)
-     * **Mutual Information (MI)** (general statistical dependency with `log1p(SalePrice)`)
-     * **Absolute Target Correlation** (linear association strength)
-   * Retained the **Top 60 features** for downstream predictive modeling in Module 5.
+1. **Target Log-Transformation:** `log1p(SalePrice)` reduces target skewness from **`1.8813`** to **`0.1216`**.
+2. **Explicit Ordinal Encoding (`20` columns, no substring matching):**
+   * `ExterQual`, `ExterCond`, `BsmtQual`, `BsmtCond`, `HeatingQC`, `KitchenQual`, `FireplaceQu`, `GarageQual`, `GarageCond`, `PoolQC`, `BsmtExposure`, `BsmtFinType1`, `BsmtFinType2`, `GarageFinish`, `Functional`, `PavedDrive`, `Fence`, `LotShape`, `LandSlope`, `Utilities`.
+   * Works consistently under both Pandas 2.x (`object`) and 3.x (`string`) dtypes.
+   * **`Condition1`, `Condition2`, and `SaleCondition` remain nominal** and are One-Hot encoded (fixing the prior substring-matching bug on `"Cond"`).
+3. **Nominal One-Hot Encoding (`25` columns):**
+   * `MSSubClass` is explicitly cast to string and One-Hot encoded rather than log-transformed as a number.
+   * Structural absence columns (`Alley`, `MasVnrType`, `GarageType`, `MiscFeature`, `renovation_type`) restore literal `"None"` before `pd.get_dummies(..., drop_first=True)`.
+   * Total encoded feature count after dropping metadata IDs: **`244`** features (down from `1,063+` previously).
+4. **Skewness Normalization & Scaling:**
+   * **`47`** non-negative numeric columns with `|skew| > 0.75` (fit on train) receive `np.log1p`.
+   * Continuous predictors are scaled with `RobustScaler` fit strictly on training data.
 
 ---
 
-## 5. Key Takeaways & Next Steps
-* **Leakage-Free Design:** Every aggregation (`Neighborhood_Median_PricePerSqM`), threshold, scaler, and selector was fit strictly on `X_train` and `y_train`.
-* **High Predictive Signal:** Newly constructed interaction terms (`Qual_x_TotalSF`, `TotalSF`) and spatial price baselines (`Neighborhood_Median_PricePerSqM`) substantially strengthen linear and non-linear relationships with `SalePrice`.
-* **Next Step (Module 5):** Train, cross-validate, and tune regularized linear models (Ridge, Lasso, ElasticNet) and gradient-boosted decision trees (XGBoost, LightGBM, CatBoost) on the selected Top-60 feature set.
+## 4. Multicollinearity Pruning & Feature Selection (Top-60)
+
+1. **Pairwise Correlation Filter (`|r| > 0.90`):** Dropped **`29`** redundant features (including `amenity_composite_score`, `renovation_cost_usd`, `mortgage_rate_pct`, `local_price_index`, `unemployment_rate_pct`, `GrLivArea_SqM`, `TotalSF_SqM`, `PropertyAge`, `YearsSinceRemodel`, `HasGarage`, `GarageAge`, `Qual_x_TotalSF`, `Qual_x_GrLivArea`, and duplicate structural dummy columns).
+2. **Iterative VIF Pruning (`VIF > 10.0`, top 80 candidates by `|corr(y)|`):** Dropped **`9`** features (`Fireplaces` [∞], `TotalSF` [68.59], `TotalBathrooms` [57.55], `GrLivArea` [28.92], `InteriorAmenityCount` [28.58], `YearBuilt` [16.81], `MasVnrArea` [14.11], `2ndFlrSF` [12.25], `GarageType_Attchd` [12.04]). Maximum remaining VIF across the candidate block: **`8.60`** (`<= 10.0`).
+3. **Selection Criterion (`|Pearson r|` with `log1p(SalePrice)`):** Retained the **Top 60** surviving features, including **`3` Module 1 synthetic contextual features**: `distance_to_school_km`, `renovation_type_MajorStructural`, and `renovation_type_KitchenBath`.
+
+*(Limitation Note — `days_on_market`: While not selected into the Top-60 here, historical `days_on_market` is a post-outcome variable unavailable at initial pre-listing valuation; see Data Dictionary and Module 6 notes.)*
+
+---
+
+## 5. Automated Verification
+* `tests/test_feature_engineering.py` (**3/3 tests passing** in `real-estate-env`):
+  1. `test_validation_targets_do_not_change_target_derived_features` (strict leave-one-out / no target leakage)
+  2. `test_ordinal_mapping_preserves_nominal_condition_columns` (metadata exclusion, nominal `Condition1/2`, `SaleCondition`, `MSSubClass`, explicit ordinal columns)
+  3. `test_garage_age_handles_zero_sentinel` (`HasGarage` and `GarageAge` on `GarageYrBlt = 0.0` / `NaN`)

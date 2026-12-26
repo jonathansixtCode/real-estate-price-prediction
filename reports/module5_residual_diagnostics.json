@@ -1,0 +1,29 @@
+{
+  "best_model": "XGBoost Regressor",
+  "Mean_Residual_Log": -0.0010849808186155858,
+  "Std_Residual_Log": 0.13926385135426667,
+  "Mean_Residual_USD": 1342.858286590233,
+  "Median_Residual_USD": 1190.1784925306565,
+  "Residual_Skewness": -1.5981846996624496,
+  "Residual_Kurtosis": 10.286353743082302,
+  "Shapiro_Wilk_Stat": 0.8958931777446834,
+  "Shapiro_Wilk_p": 2.4462298512255887e-30,
+  "Breusch_Pagan_Stat": 0.1952338523833208,
+  "Breusch_Pagan_p": 0.6585957643395062,
+  "Outliers_Beyond_3SD": 23,
+  "OOF_RMSE_log_excl_Id524_1299": 0.13266405674401183,
+  "OOF_MAPE_pct_excl_Id524_1299": 9.576608193402429,
+  "Segment_Mean_Bias_USD": {
+    "Q1: Budget (<$130k)": -5484.739192492149,
+    "Q2: Mid-Low": -428.7056386372873,
+    "Q3: Mid-High": -1547.1258965690279,
+    "Q4: Luxury (>$214k)": 12944.988815484872
+  },
+  "Neighborhood_Bias_Top5_USD": {
+    "StoneBr": 25561.932518283265,
+    "ClearCr": 17019.241189135115,
+    "Crawfor": 14538.235731879202,
+    "NoRidge": 14473.1501802614,
+    "Veenker": 12013.375847828058
+  }
+}

@@ -4,18 +4,47 @@ Ames Housing Dataset — Leak-Free Feature Pipeline
 
 Provides modular functions for:
 - Constructing domain-specific features without data leakage
-- Applying log1p target/skew transforms, ordinal encoding, one-hot encoding, and scaling
-- Reducing multicollinearity (correlation + VIF) and selecting top features
+- Excluding operational metadata / high-cardinality ID fields (`renovation_contractor`, `renovation_permit_id`)
+- Applying explicit ordinal encoding (20 true ordinal columns), nominal One-Hot encoding
+  (including `MSSubClass` and keeping `Condition1`, `Condition2`, `SaleCondition` nominal),
+  log1p target/skew transforms, and RobustScaler scaling
+- Reducing multicollinearity (correlation + iterative VIF) and selecting top-k features
 - Exporting processed CSV matrices directly to `data/processed`
 """
 
-from typing import Dict, List, Tuple, Optional
+from typing import Dict, List, Tuple, Optional, Any
 import os
 import numpy as np
 import pandas as pd
 from sklearn.base import BaseEstimator, TransformerMixin
 from sklearn.preprocessing import RobustScaler
 
+
+EXCLUDED_METADATA_COLS: Tuple[str, ...] = (
+    "renovation_contractor",
+    "renovation_permit_id",
+)
+
+ORDINAL_QUALITY_COLS: Tuple[str, ...] = (
+    "ExterQual",
+    "ExterCond",
+    "BsmtQual",
+    "BsmtCond",
+    "HeatingQC",
+    "KitchenQual",
+    "FireplaceQu",
+    "GarageQual",
+    "GarageCond",
+    "PoolQC",
+)
+
+STRUCTURAL_NONE_CAT_COLS: Tuple[str, ...] = (
+    "Alley",
+    "MasVnrType",
+    "GarageType",
+    "MiscFeature",
+    "renovation_type",
+)
 
 ORDINAL_QUALITY_MAP: Dict[str, int] = {
     "None": 0,
@@ -54,6 +83,98 @@ GARAGE_FINISH_MAP: Dict[str, int] = {
     "RFn": 2,
     "Fin": 3,
 }
+
+FUNCTIONAL_MAP: Dict[str, int] = {
+    "Sal": 1,
+    "Sev": 2,
+    "Maj2": 3,
+    "Maj1": 4,
+    "Mod": 5,
+    "Min2": 6,
+    "Min1": 7,
+    "Typ": 8,
+}
+
+PAVED_DRIVE_MAP: Dict[str, int] = {
+    "N": 0,
+    "P": 1,
+    "Y": 2,
+}
+
+FENCE_MAP: Dict[str, int] = {
+    "None": 0,
+    "NA": 0,
+    "MnWw": 1,
+    "GdWo": 2,
+    "MnPrv": 3,
+    "GdPrv": 4,
+}
+
+LOT_SHAPE_MAP: Dict[str, int] = {
+    "IR3": 1,
+    "IR2": 2,
+    "IR1": 3,
+    "Reg": 4,
+}
+
+LAND_SLOPE_MAP: Dict[str, int] = {
+    "Sev": 1,
+    "Mod": 2,
+    "Gtl": 3,
+}
+
+UTILITIES_MAP: Dict[str, int] = {
+    "ELO": 1,
+    "NoSeWa": 2,
+    "NoSewr": 3,
+    "AllPub": 4,
+}
+
+EXPLICIT_ORDINAL_MAPS: Dict[str, Dict[str, int]] = {
+    **{col: ORDINAL_QUALITY_MAP for col in ORDINAL_QUALITY_COLS},
+    "BsmtExposure": BASEMENT_EXPOSURE_MAP,
+    "BsmtFinType1": BASEMENT_FINISH_MAP,
+    "BsmtFinType2": BASEMENT_FINISH_MAP,
+    "GarageFinish": GARAGE_FINISH_MAP,
+    "Functional": FUNCTIONAL_MAP,
+    "PavedDrive": PAVED_DRIVE_MAP,
+    "Fence": FENCE_MAP,
+    "LotShape": LOT_SHAPE_MAP,
+    "LandSlope": LAND_SLOPE_MAP,
+    "Utilities": UTILITIES_MAP,
+}
+
+
+def _is_categorical_like(series: pd.Series) -> bool:
+    """Return True for object, string (Pandas 2 & 3), or categorical Series."""
+    dtype = series.dtype
+    return (
+        pd.api.types.is_object_dtype(dtype)
+        or pd.api.types.is_string_dtype(dtype)
+        or isinstance(dtype, pd.CategoricalDtype)
+    )
+
+
+def _apply_explicit_ordinal_maps(frame: pd.DataFrame) -> pd.DataFrame:
+    """Map the 20 explicit Ames ordinal columns to integer ranks without substring matching."""
+    out = frame.copy()
+    for col, mapping in EXPLICIT_ORDINAL_MAPS.items():
+        if col in out.columns and _is_categorical_like(out[col]):
+            default_val = 0 if "None" in mapping else int(np.median(list(mapping.values())))
+            filled = out[col].astype("object").fillna("None") if "None" in mapping else out[col].astype("object")
+            out[col] = filled.map(mapping).fillna(default_val).astype(float)
+    return out
+
+
+def _normalize_nominal_columns(frame: pd.DataFrame) -> pd.DataFrame:
+    """Cast nominal code columns (MSSubClass) to string and restore structural 'None' tokens."""
+    out = frame.copy()
+    if "MSSubClass" in out.columns:
+        out["MSSubClass"] = out["MSSubClass"].astype("Int64").astype(str)
+    for col in STRUCTURAL_NONE_CAT_COLS:
+        if col in out.columns and _is_categorical_like(out[col]):
+            out[col] = out[col].astype("object").fillna("None").astype(str)
+    return out
 
 
 def _variance_inflation_factors(frame: pd.DataFrame) -> List[float]:
@@ -101,6 +222,7 @@ class LeakageSafeFeaturePreprocessor(BaseEstimator, TransformerMixin):
         top_k: int = 60,
         skew_threshold: float = 0.75,
         target_col: str = "SalePrice",
+        exclude_cols: Tuple[str, ...] = EXCLUDED_METADATA_COLS,
     ):
         self.corr_threshold = corr_threshold
         self.vif_threshold = vif_threshold
@@ -108,6 +230,7 @@ class LeakageSafeFeaturePreprocessor(BaseEstimator, TransformerMixin):
         self.top_k = top_k
         self.skew_threshold = skew_threshold
         self.target_col = target_col
+        self.exclude_cols = exclude_cols
 
     def fit(self, X: pd.DataFrame, y: pd.Series):
         if not isinstance(X, pd.DataFrame):
@@ -117,7 +240,9 @@ class LeakageSafeFeaturePreprocessor(BaseEstimator, TransformerMixin):
         if y is None or len(y) != len(X):
             raise ValueError("A target value is required for every training row.")
 
-        self.input_columns_ = [column for column in X.columns if column != "Id"]
+        drop_set = {"Id", *self.exclude_cols}
+        self.excluded_columns_ = [c for c in X.columns if c in self.exclude_cols]
+        self.input_columns_ = [column for column in X.columns if column not in drop_set]
         X = X.reindex(columns=self.input_columns_)
         y_values = np.asarray(y, dtype=float)
         sale_prices = np.expm1(y_values)
@@ -201,28 +326,14 @@ class LeakageSafeFeaturePreprocessor(BaseEstimator, TransformerMixin):
 
     @staticmethod
     def _apply_ordinal_maps(frame: pd.DataFrame) -> pd.DataFrame:
-        out = frame.copy()
-        qual_like_cols = [
-            c for c in out.columns
-            if any(token in c for token in [
-                "Qual", "Cond", "Exter", "BsmtQual", "BsmtCond", "HeatingQC",
-                "KitchenQual", "FireplaceQu", "GarageQual", "GarageCond", "PoolQC",
-            ])
-            and out[c].dtype == "object"
-        ]
-        for col in qual_like_cols:
-            out[col] = out[col].fillna("None").map(ORDINAL_QUALITY_MAP).fillna(0)
-        if "BsmtExposure" in out.columns and out["BsmtExposure"].dtype == "object":
-            out["BsmtExposure"] = out["BsmtExposure"].fillna("None").map(BASEMENT_EXPOSURE_MAP).fillna(0)
-        for col in ["BsmtFinType1", "BsmtFinType2"]:
-            if col in out.columns and out[col].dtype == "object":
-                out[col] = out[col].fillna("None").map(BASEMENT_FINISH_MAP).fillna(0)
-        if "GarageFinish" in out.columns and out["GarageFinish"].dtype == "object":
-            out["GarageFinish"] = out["GarageFinish"].fillna("None").map(GARAGE_FINISH_MAP).fillna(0)
-        return out
+        return _apply_explicit_ordinal_maps(frame)
 
     def _fit_feature_transforms(self, frame: pd.DataFrame, y_values: np.ndarray) -> None:
-        encoded = self._apply_ordinal_maps(frame)
+        encoded = _normalize_nominal_columns(self._apply_ordinal_maps(frame))
+        self.ordinal_columns_ = [
+            col for col in EXPLICIT_ORDINAL_MAPS.keys()
+            if col in frame.columns and _is_categorical_like(frame[col])
+        ]
         self.numeric_columns_ = encoded.select_dtypes(include=[np.number]).columns.tolist()
         self.numeric_medians_ = encoded[self.numeric_columns_].median().fillna(0.0)
         encoded[self.numeric_columns_] = encoded[self.numeric_columns_].fillna(self.numeric_medians_)
@@ -233,16 +344,18 @@ class LeakageSafeFeaturePreprocessor(BaseEstimator, TransformerMixin):
         encoded[self.skewed_columns_] = np.log1p(encoded[self.skewed_columns_])
         self.categorical_columns_ = [
             col for col in encoded.columns
-            if (
-                pd.api.types.is_object_dtype(encoded[col].dtype)
-                or pd.api.types.is_string_dtype(encoded[col].dtype)
-                or isinstance(encoded[col].dtype, pd.CategoricalDtype)
-            )
+            if _is_categorical_like(encoded[col])
         ]
         self.categorical_levels_ = {
-            col: sorted(encoded[col].dropna().unique().tolist())
+            col: sorted(encoded[col].dropna().astype(str).unique().tolist())
             for col in self.categorical_columns_
         }
+        for col in self.categorical_columns_:
+            encoded[col] = pd.Categorical(
+                encoded[col].astype(str),
+                categories=self.categorical_levels_[col],
+                ordered=True,
+            )
         encoded = pd.get_dummies(encoded, columns=self.categorical_columns_, drop_first=True)
         self.encoded_columns_ = list(encoded.columns)
         encoded = encoded.fillna(0.0)
@@ -259,7 +372,7 @@ class LeakageSafeFeaturePreprocessor(BaseEstimator, TransformerMixin):
         )
 
     def _transform_features(self, frame: pd.DataFrame) -> pd.DataFrame:
-        encoded = self._apply_ordinal_maps(frame)
+        encoded = _normalize_nominal_columns(self._apply_ordinal_maps(frame))
         numeric_columns = [col for col in self.numeric_columns_ if col in encoded.columns]
         encoded[numeric_columns] = encoded[numeric_columns].fillna(
             self.numeric_medians_.reindex(numeric_columns)
@@ -273,7 +386,9 @@ class LeakageSafeFeaturePreprocessor(BaseEstimator, TransformerMixin):
         for col in self.categorical_columns_:
             if col in encoded.columns:
                 encoded[col] = pd.Categorical(
-                    encoded[col], categories=self.categorical_levels_[col], ordered=True
+                    encoded[col].astype(str),
+                    categories=self.categorical_levels_[col],
+                    ordered=True,
                 )
         encoded = pd.get_dummies(encoded, columns=self.categorical_columns_, drop_first=True)
         encoded = encoded.reindex(columns=self.encoded_columns_, fill_value=0.0)
@@ -287,18 +402,21 @@ class LeakageSafeFeaturePreprocessor(BaseEstimator, TransformerMixin):
 
     def _select_columns(self, frame: pd.DataFrame, y_values: np.ndarray) -> List[str]:
         remaining = frame.copy()
+        self.high_corr_dropped_: List[str] = []
         if remaining.shape[1] > 1:
             correlations = remaining.corr().abs()
             upper = correlations.where(
                 np.triu(np.ones(correlations.shape), k=1).astype(bool)
             )
-            drop_cols = [
+            self.high_corr_dropped_ = [
                 col for col in upper.columns
                 if any(upper[col] > self.corr_threshold)
             ]
-            remaining = remaining.drop(columns=drop_cols, errors="ignore")
+            remaining = remaining.drop(columns=self.high_corr_dropped_, errors="ignore")
 
         target = pd.Series(y_values, index=remaining.index)
+        self.vif_dropped_: List[Dict[str, Any]] = []
+        self.max_remaining_vif_: float = 1.0
         if remaining.shape[1] > 2:
             target_corr = remaining.apply(lambda col: abs(col.corr(target))).fillna(0.0)
             candidates = target_corr.nlargest(self.max_vif_cols).index.tolist()
@@ -306,15 +424,18 @@ class LeakageSafeFeaturePreprocessor(BaseEstimator, TransformerMixin):
             while sub_frame.shape[1] > 1:
                 vifs = _variance_inflation_factors(sub_frame)
                 max_vif = max(vifs)
+                self.max_remaining_vif_ = float(max_vif)
                 if max_vif <= self.vif_threshold:
                     break
                 drop_idx = int(np.argmax(vifs))
                 column = sub_frame.columns[drop_idx]
+                self.vif_dropped_.append({"feature": column, "vif": round(float(max_vif), 2)})
                 sub_frame = sub_frame.drop(columns=[column])
                 remaining = remaining.drop(columns=[column], errors="ignore")
 
         scores = remaining.apply(lambda col: abs(col.corr(target))).fillna(0.0)
-        return scores.nlargest(min(self.top_k, remaining.shape[1])).index.tolist()
+        self.selection_scores_ = scores.sort_values(ascending=False)
+        return self.selection_scores_.nlargest(min(self.top_k, remaining.shape[1])).index.tolist()
 
 
 def construct_derived_features(
@@ -324,8 +445,8 @@ def construct_derived_features(
 ) -> Tuple[pd.DataFrame, Optional[pd.DataFrame]]:
     """
     Create domain-engineered features without data leakage.
-    Training rows use leave-one-out neighborhood prices; test rows use the full
-    training-only neighborhood prices.
+    Training rows use leave-one-out neighborhood median price per square meter;
+    test rows use the full training-only neighborhood medians.
     """
     train_out = train_df.copy()
     test_out = test_df.copy() if test_df is not None else None
@@ -394,15 +515,22 @@ def construct_derived_features(
         if "YearRemodAdd" in out.columns:
             out["YearsSinceRemodel"] = (yr_sold - out["YearRemodAdd"]).clip(lower=0)
             out["IsRenovated"] = (
-                (out["YearRemodAdd"] != out["YearBuilt"]).astype(int)
+                (out["YearRemodAdd"] > out["YearBuilt"]).astype(int)
                 if "YearBuilt" in out.columns
                 else 0
             )
             if "YearBuilt" in out.columns:
                 out["RemodelSpanYears"] = (out["YearRemodAdd"] - out["YearBuilt"]).clip(lower=0)
         if "GarageYrBlt" in out.columns:
-            garage_yr = out["GarageYrBlt"].fillna(out["YearBuilt"] if "YearBuilt" in out.columns else yr_sold)
-            out["GarageAge"] = (yr_sold - garage_yr).clip(lower=0)
+            # Handle Module 3 sentinel value (0.0 = no garage) explicitly instead of computing age ~2006-2010
+            has_garage = out["GarageYrBlt"].notna() & (out["GarageYrBlt"] > 0)
+            out["HasGarage"] = has_garage.astype(int)
+            out["GarageAge"] = np.where(
+                has_garage,
+                (yr_sold - out["GarageYrBlt"]).clip(lower=0),
+                0.0,
+            )
+            out["GarageYrBlt"] = np.where(has_garage, out["GarageYrBlt"], np.nan)
 
         full_b = out["FullBath"].fillna(0) if "FullBath" in out.columns else 0
         half_b = out["HalfBath"].fillna(0) if "HalfBath" in out.columns else 0
@@ -420,8 +548,11 @@ def construct_derived_features(
             lot_safe = out["LotArea"].replace(0, np.nan)
             out["LivingToLotRatio"] = (gr_liv_sf / lot_safe).fillna(0.0)
 
-        amenity_cols = [c for c in ["Fireplaces", "GarageCars", "TotalBathrooms"] if c in out.columns]
-        out["AmenityProximityScore"] = out[amenity_cols].fillna(0).sum(axis=1) if amenity_cols else 0.0
+        # Accurate name: counts interior functional amenities (distinct from Module 1 spatial amenity_composite_score)
+        interior_amenity_cols = [c for c in ["Fireplaces", "GarageCars", "TotalBathrooms"] if c in out.columns]
+        out["InteriorAmenityCount"] = (
+            out[interior_amenity_cols].fillna(0).sum(axis=1) if interior_amenity_cols else 0.0
+        )
 
         if "OverallQual" in out.columns:
             out["Qual_x_TotalSF"] = out["OverallQual"].fillna(0) * out["TotalSF"]
@@ -442,10 +573,12 @@ def encode_and_transform_features(
     test_df: Optional[pd.DataFrame] = None,
     target_col: str = "SalePrice",
     skew_threshold: float = 0.75,
+    exclude_cols: Tuple[str, ...] = EXCLUDED_METADATA_COLS,
 ) -> Tuple[pd.DataFrame, pd.Series, Optional[pd.DataFrame]]:
     """
-    Transform target with log1p, encode ordinal and nominal features without leakage,
-    unskew skewed numeric predictors, and scale with RobustScaler fit on train only.
+    Transform target with log1p, drop metadata/ID columns, encode explicit ordinal
+    and nominal features without leakage, unskew skewed numeric predictors,
+    and scale with RobustScaler fit on train only.
     """
     train_work = train_df.copy()
     test_work = test_df.copy() if test_df is not None else None
@@ -459,41 +592,24 @@ def encode_and_transform_features(
         name=f"{target_col}_log",
     )
 
-    drop_cols = [c for c in [target_col, "Id"] if c in train_work.columns]
+    drop_cols = [c for c in [target_col, "Id", *exclude_cols] if c in train_work.columns]
     X_tr = train_work.drop(columns=drop_cols)
-    X_te = test_work.drop(columns=[c for c in ["Id"] if c in test_work.columns]) if test_work is not None else None
+    X_te = (
+        test_work.drop(columns=[c for c in ["Id", *exclude_cols] if c in test_work.columns])
+        if test_work is not None
+        else None
+    )
 
-    qual_like_cols = [
-        c for c in X_tr.columns
-        if any(token in c for token in ["Qual", "Cond", "Exter", "BsmtQual", "BsmtCond", "HeatingQC", "KitchenQual", "FireplaceQu", "GarageQual", "GarageCond", "PoolQC"])
-        and X_tr[c].dtype == "object"
-    ]
-    for col in qual_like_cols:
-        X_tr[col] = X_tr[col].fillna("None").map(ORDINAL_QUALITY_MAP).fillna(0)
-        if X_te is not None and col in X_te.columns:
-            X_te[col] = X_te[col].fillna("None").map(ORDINAL_QUALITY_MAP).fillna(0)
-
-    if "BsmtExposure" in X_tr.columns and X_tr["BsmtExposure"].dtype == "object":
-        X_tr["BsmtExposure"] = X_tr["BsmtExposure"].fillna("None").map(BASEMENT_EXPOSURE_MAP).fillna(0)
-        if X_te is not None and "BsmtExposure" in X_te.columns:
-            X_te["BsmtExposure"] = X_te["BsmtExposure"].fillna("None").map(BASEMENT_EXPOSURE_MAP).fillna(0)
-
-    for bsmt_fin in ["BsmtFinType1", "BsmtFinType2"]:
-        if bsmt_fin in X_tr.columns and X_tr[bsmt_fin].dtype == "object":
-            X_tr[bsmt_fin] = X_tr[bsmt_fin].fillna("None").map(BASEMENT_FINISH_MAP).fillna(0)
-            if X_te is not None and bsmt_fin in X_te.columns:
-                X_te[bsmt_fin] = X_te[bsmt_fin].fillna("None").map(BASEMENT_FINISH_MAP).fillna(0)
-
-    if "GarageFinish" in X_tr.columns and X_tr["GarageFinish"].dtype == "object":
-        X_tr["GarageFinish"] = X_tr["GarageFinish"].fillna("None").map(GARAGE_FINISH_MAP).fillna(0)
-        if X_te is not None and "GarageFinish" in X_te.columns:
-            X_te["GarageFinish"] = X_te["GarageFinish"].fillna("None").map(GARAGE_FINISH_MAP).fillna(0)
+    X_tr = _normalize_nominal_columns(_apply_explicit_ordinal_maps(X_tr))
+    if X_te is not None:
+        X_te = _normalize_nominal_columns(_apply_explicit_ordinal_maps(X_te))
 
     num_cols = X_tr.select_dtypes(include=[np.number]).columns.tolist()
-    X_tr[num_cols] = X_tr[num_cols].fillna(X_tr[num_cols].median())
+    tr_medians = X_tr[num_cols].median().fillna(0.0)
+    X_tr[num_cols] = X_tr[num_cols].fillna(tr_medians)
     if X_te is not None:
         te_num_cols = [c for c in num_cols if c in X_te.columns]
-        X_te[te_num_cols] = X_te[te_num_cols].fillna(X_tr[te_num_cols].median())
+        X_te[te_num_cols] = X_te[te_num_cols].fillna(tr_medians.reindex(te_num_cols))
 
     skewed_cols = [
         c for c in num_cols
@@ -504,8 +620,13 @@ def encode_and_transform_features(
         if X_te is not None and col in X_te.columns:
             X_te[col] = np.log1p(X_te[col].clip(lower=0))
 
-    cat_cols = X_tr.select_dtypes(include=["object", "category"]).columns.tolist()
+    cat_cols = [col for col in X_tr.columns if _is_categorical_like(X_tr[col])]
     if cat_cols:
+        levels = {col: sorted(X_tr[col].dropna().astype(str).unique().tolist()) for col in cat_cols}
+        for col in cat_cols:
+            X_tr[col] = pd.Categorical(X_tr[col].astype(str), categories=levels[col], ordered=True)
+            if X_te is not None and col in X_te.columns:
+                X_te[col] = pd.Categorical(X_te[col].astype(str), categories=levels[col], ordered=True)
         X_tr = pd.get_dummies(X_tr, columns=cat_cols, drop_first=True)
         if X_te is not None:
             te_cat_cols = [c for c in cat_cols if c in X_te.columns]

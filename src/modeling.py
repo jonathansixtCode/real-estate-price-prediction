@@ -40,6 +40,13 @@ try:
 except ImportError:
     HAS_LGBM = False
 
+try:
+    import statsmodels.api as sm
+    from statsmodels.stats.diagnostic import het_breuschpagan
+    HAS_STATSMODELS = True
+except ImportError:
+    HAS_STATSMODELS = False
+
 
 def get_candidate_models(random_state: int = 42) -> Dict[str, Any]:
     """
@@ -300,7 +307,9 @@ def evaluate_models_cv(
             "R2_log_Mean": fold_df["R2_log"].mean(),
             "RMSE_USD_Mean": fold_df["RMSE_USD"].mean(),
             "MAE_USD_Mean": fold_df["MAE_USD"].mean(),
+            "MAE_USD_Std": fold_df["MAE_USD"].std(),
             "MAPE_pct_Mean": fold_df["MAPE_pct"].mean(),
+            "MAPE_pct_Std": fold_df["MAPE_pct"].std(),
             "R2_USD_Mean": fold_df["R2_USD"].mean(),
         }
         results_records.append(summary_row)
@@ -357,7 +366,8 @@ def analyze_residuals(
     res_log = y_true_log_arr - y_pred_log_arr
     res_usd = y_true_usd - y_pred_usd
     pct_error = (res_usd / y_true_usd) * 100.0
-    std_res_log = (res_log - np.mean(res_log)) / np.std(res_log)
+    std_log = float(np.std(res_log, ddof=1))
+    std_res_log = (res_log - np.mean(res_log)) / std_log
 
     res_df = pd.DataFrame(
         {
@@ -381,24 +391,51 @@ def analyze_residuals(
     )
 
     if df_context is not None:
-        for col in ["OverallQual", "GrLivArea", "Neighborhood"]:
+        for col in ["Id", "OverallQual", "GrLivArea", "Neighborhood"]:
             if col in df_context.columns:
                 res_df[col] = df_context[col].values
 
     shapiro_stat, shapiro_p = stats.shapiro(res_log)
     segment_bias = res_df.groupby("Price_Segment", observed=False)["Residual_USD"].mean().to_dict()
 
+    bp_stat, bp_p = None, None
+    if HAS_STATSMODELS:
+        exog = sm.add_constant(y_pred_log_arr)
+        lm_stat, lm_pval, _, _ = het_breuschpagan(res_log, exog)
+        bp_stat, bp_p = float(lm_stat), float(lm_pval)
+
+    nbhd_bias_top5: Dict[str, float] = {}
+    if "Neighborhood" in res_df.columns:
+        nb_grp = res_df.groupby("Neighborhood")["Residual_USD"].agg(["count", "mean"])
+        nb_grp = nb_grp[nb_grp["count"] >= 10]
+        if not nb_grp.empty:
+            top_idx = nb_grp["mean"].abs().sort_values(ascending=False).head(5).index
+            nbhd_bias_top5 = {k: float(nb_grp.loc[k, "mean"]) for k in top_idx}
+
+    rmse_log_excl_anomalies = None
+    mape_excl_anomalies = None
+    if "Id" in res_df.columns:
+        core_mask = ~res_df["Id"].isin([524, 1299])
+        if core_mask.any():
+            rmse_log_excl_anomalies = float(np.sqrt(np.mean(res_log[core_mask.to_numpy()] ** 2)))
+            mape_excl_anomalies = float(np.mean(res_df.loc[core_mask, "Abs_Pct_Error"]))
+
     diagnostics = {
         "Mean_Residual_Log": float(np.mean(res_log)),
-        "Std_Residual_Log": float(np.std(res_log)),
+        "Std_Residual_Log": std_log,
         "Mean_Residual_USD": float(np.mean(res_usd)),
         "Median_Residual_USD": float(np.median(res_usd)),
         "Residual_Skewness": float(stats.skew(res_log)),
         "Residual_Kurtosis": float(stats.kurtosis(res_log)),
         "Shapiro_Wilk_Stat": float(shapiro_stat),
         "Shapiro_Wilk_p": float(shapiro_p),
+        "Breusch_Pagan_Stat": bp_stat,
+        "Breusch_Pagan_p": bp_p,
         "Outliers_Beyond_3SD": int(np.sum(np.abs(std_res_log) > 3.0)),
+        "OOF_RMSE_log_excl_Id524_1299": rmse_log_excl_anomalies,
+        "OOF_MAPE_pct_excl_Id524_1299": mape_excl_anomalies,
         "Segment_Mean_Bias_USD": segment_bias,
+        "Neighborhood_Bias_Top5_USD": nbhd_bias_top5,
     }
 
     return res_df, diagnostics
