@@ -1,11 +1,11 @@
 {
   "bundle_path": "models/ames_housing_bundle.joblib",
-  "model_type": "RandomForestRegressor",
+  "model_type": "XGBRegressor",
   "n_features": 60,
-  "cv_rmse_log": 0.15185,
-  "residual_std_log": 0.1519,
+  "cv_rmse_log": 0.13922,
+  "residual_std_log": 0.13926,
   "empirical_95_interval_log": [
-    -0.31985,
-    0.29202
+    -0.2938,
+    0.23814
   ]
 }

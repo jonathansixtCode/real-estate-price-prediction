@@ -19,11 +19,6 @@ import pandas as pd
 from sklearn.ensemble import RandomForestRegressor
 
 try:
-    from .modeling import evaluate_models_cv
-except ImportError:
-    from modeling import evaluate_models_cv
-
-try:
     from lightgbm import LGBMRegressor
     HAS_LGBM = True
 except ImportError:
@@ -92,6 +87,11 @@ def build_and_save_model_bundle(
     """
     os.makedirs(artifact_dir, exist_ok=True)
     estimator = get_best_estimator(random_state=random_state)
+
+    try:
+        from .modeling import evaluate_models_cv
+    except ImportError:
+        from modeling import evaluate_models_cv
 
     _, oof_predictions, fitted_models = evaluate_models_cv(
         X=X_train,
