@@ -3,6 +3,7 @@ FastAPI Property Valuation Service — Ames Housing Price Estimator
 Run from project root: uvicorn app.api:app --host 0.0.0.0 --port 8000 --reload
 """
 
+from contextlib import asynccontextmanager
 from typing import Dict
 import os
 import sys
@@ -29,27 +30,29 @@ def resolve_bundle_path() -> str:
     for cand in candidates:
         if os.path.exists(cand):
             return cand
-    return candidates[0] if candidates else "{bundle_rel_path}"
+    return candidates[0] if candidates else "models/ames_housing_bundle.joblib"
 
 
 BUNDLE_PATH = resolve_bundle_path()
-
-app = FastAPI(
-    title="Ames Real Estate Valuation API",
-    description="Predicts residential property sale prices with calibrated confidence intervals.",
-    version="1.0.0",
-)
-
 model_bundle = None
 
 
-@app.on_event("startup")
-def load_model() -> None:
+@asynccontextmanager
+async def lifespan(app: FastAPI):
     global model_bundle
     path = resolve_bundle_path()
     if not os.path.exists(path):
         raise RuntimeError(f"Model bundle not found at {path}. Run Module 6 packaging first.")
     model_bundle = joblib.load(path)
+    yield
+
+
+app = FastAPI(
+    title="Ames Real Estate Valuation API",
+    description="Predicts residential property sale prices with calibrated confidence intervals.",
+    version="1.0.0",
+    lifespan=lifespan,
+)
 
 
 class ValuationRequest(BaseModel):

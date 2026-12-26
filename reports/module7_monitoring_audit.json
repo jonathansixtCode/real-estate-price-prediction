@@ -1,66 +1,65 @@
 {
-  "model_type": "RandomForestRegressor",
-  "baseline_cv_rmse_log": 0.1572997436313047,
+  "model_type": "XGBRegressor",
+  "baseline_cv_rmse_log": 0.1392203779189081,
   "n_monitored_features": 60,
-  "n_drifted_features": 19,
-  "drifted_feature_share": 0.3167,
+  "n_drifted_features": 6,
+  "drifted_feature_share": 0.1,
   "top_drifted_features": [
     {
-      "feature": "CentralAir_Y",
-      "psi": 5.90948,
-      "ks_statistic": 0.4723,
+      "feature": "Neighborhood_Median_PricePerSqM",
+      "psi": 1.68722,
+      "ks_statistic": 0.3403,
       "ks_pvalue": 0.0
     },
     {
-      "feature": "KitchenQual_TA",
-      "psi": 5.84604,
-      "ks_statistic": 0.2604,
+      "feature": "GarageArea",
+      "psi": 0.24729,
+      "ks_statistic": 0.2015,
       "ks_pvalue": 0.0
     },
     {
-      "feature": "BsmtExposure_No",
-      "psi": 5.32129,
-      "ks_statistic": 0.3729,
+      "feature": "TotalBsmtSF",
+      "psi": 0.23984,
+      "ks_statistic": 0.2092,
       "ks_pvalue": 0.0
     },
     {
-      "feature": "GarageQual_TA",
-      "psi": 5.28481,
-      "ks_statistic": 0.4666,
+      "feature": "1stFlrSF",
+      "psi": 0.22892,
+      "ks_statistic": 0.1895,
       "ks_pvalue": 0.0
     },
     {
-      "feature": "GarageCond_TA",
-      "psi": 5.28327,
-      "ks_statistic": 0.4729,
+      "feature": "OverallQual",
+      "psi": 0.21571,
+      "ks_statistic": 0.2773,
       "ks_pvalue": 0.0
     }
   ],
   "trigger_decision": {
     "retraining_recommended": true,
-    "active_alert_count": 2,
+    "active_alert_count": 1,
     "active_alerts": [
-      "covariate_drift_share_exceeded",
       "severe_feature_psi_exceeded"
     ],
     "triggers": {
       "covariate_drift_share_exceeded": {
-        "triggered": true,
-        "observed": 0.3167,
+        "triggered": false,
+        "observed": 0.1,
         "threshold": 0.15,
-        "description": "Share of drifted features (31.7%) >= 15.0%"
+        "description": "Share of drifted features (10.0%) >= 15.0%"
       },
       "severe_feature_psi_exceeded": {
         "triggered": true,
-        "observed": 5.90948,
+        "observed": 1.68722,
         "threshold": 0.25,
-        "description": "Maximum feature PSI (5.9095) >= 0.25"
+        "description": "Maximum feature PSI (1.6872) >= 0.25"
       },
       "rolling_rmse_degradation_exceeded": {
         "triggered": false,
-        "observed": 0.16447,
-        "threshold": 0.18876,
-        "description": "Latest batch RMSE_log (0.16447) >= 0.18876 (+20% over baseline 0.15730)"
+        "observed": 0.15911,
+        "threshold": 0.16706,
+        "description": "Latest rolling window RMSE_log (n=180) (0.15911) >= 0.16706 (+20% over baseline 0.13922)"
       },
       "new_labeled_volume_ready": {
         "triggered": true,
@@ -72,9 +71,10 @@
     "recommended_action": "TRIGGER RETRAINING PIPELINE: Re-run Modules 3–6 on combined historical + recent closed sales and validate challenger model before promotion."
   },
   "artifacts": {
-    "feature_drift_csv": "reports\\module7_feature_drift_report.csv",
-    "batch_metrics_csv": "reports\\module7_rolling_error_metrics.csv",
-    "monitoring_dashboard_html": "reports\\module7_monitoring_dashboard.html",
+    "feature_drift_csv": "reports/module7_feature_drift_report.csv",
+    "batch_metrics_csv": "reports/module7_batch_error_metrics.csv",
+    "rolling_metrics_csv": "reports/module7_rolling_error_metrics.csv",
+    "monitoring_dashboard_html": "reports/module7_monitoring_dashboard.html",
     "dashboard_engine": "Built-in Governance HTML Dashboard"
   }
 }

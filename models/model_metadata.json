@@ -2,10 +2,10 @@
   "bundle_path": "models/ames_housing_bundle.joblib",
   "model_type": "RandomForestRegressor",
   "n_features": 60,
-  "cv_rmse_log": 0.1573,
-  "residual_std_log": 0.15734,
+  "cv_rmse_log": 0.15185,
+  "residual_std_log": 0.1519,
   "empirical_95_interval_log": [
-    -0.33422,
-    0.29551
+    -0.31985,
+    0.29202
   ]
 }

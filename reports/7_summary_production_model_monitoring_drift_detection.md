@@ -1,47 +1,72 @@
 # Module 7: Production Model Monitoring, Drift Detection & Automated Retraining
 
 ## 1. Overview & Objectives
+This module implements a **simulated production monitoring workflow** for the updated fold-safe **`XGBRegressor`** bundle (`models/ames_housing_bundle.joblib`, 60 selected features from Modules 4–6). It detects both **data drift** (covariate shift) and **prediction error degradation** (concept drift) and evaluates automated retraining triggers.
 
-This module demonstrates a **simulated production monitoring** workflow for the local fold-safe Ames Housing bundle (`RandomForestRegressor`, 60 features). The bundle has not been redeployed to the live services. The workflow detects shifts in simulated incoming feature distributions (*Data Drift*) and prediction errors (*Concept Drift*) to evaluate retraining triggers.
+* **Baseline Model:** `XGBRegressor` (60 features, pooled fold-safe OOF `RMSE_log = 0.13922`)
+* **Reference Dataset:** `data/processed/X_train_selected.csv` ($n = 1,458$)
+* **Stream Source:** `data/processed/X_test_selected.csv` (8 weekly batches × 120 sales = 960 transactions)
+* **Monitoring Engine:** `src/monitoring.py` (built-in standalone HTML governance dashboard; `Evidently` is not installed in `real-estate-env`)
 
-* **Baseline Model:** `models/ames_housing_bundle.joblib` (`RandomForestRegressor`, 60 selected features)
-* **Reference Dataset:** `X_train_selected.csv` ($n = 1,458$)
-* **Reference Metric (pooled fold-safe OOF RMSE, `log1p`):** `0.15730`
-* **Monitoring Engine:** `src/monitoring.py` (built-in standalone HTML governance report; `Evidently` is unavailable in this environment)
+---
 
-## 2. Production Stream Simulation
+## 2. Production Stream Simulation & Statistical Safeguards
+* **Weeks 1–4 (Stationary Phase):** Listings follow historical feature distributions with mild Gaussian jitter applied **only to truly continuous features (`nunique > 10`)**.
+* **Weeks 5–8 (Market Shift / Drift Phase):** Progressive upward shift on key value drivers (`OverallQual`, `TotalBsmtSF`, `1stFlrSF`, `2ndFlrSF`, `GarageArea`, `Neighborhood_Median_PricePerSqM`, `GarageCars`) combined with progressive concept drift (`+0.08 * severity` on `log1p(SalePrice)`).
+* **Discrete PSI Fix:** `compute_psi()` now uses discrete level proportions for binary/low-cardinality ordinal features (`nunique <= 10`) instead of continuous quantile/linear binning. This eliminated prior artificial `PSI = 5.4–5.9` spikes on binary dummies (`CentralAir_Y`, `KitchenQual_TA`, etc.) and low-cardinality ordinals (`PavedDrive`, `BsmtCond`).
 
-To simulate realistic production behavior over time, **8 weekly batches** of 120 property sales each (totaling **960 transactions**) are generated:
+---
 
-* **Weeks 1–4 (Stationary Phase):** Incoming data distributions closely match the historical training data.
-* **Weeks 5–8 (Market Shift / Drift Phase):** A progressive market shift occurs:
-  * **Covariate Drift:** Increasing proportion of newer, larger, and higher-end properties.
-  * **Concept Drift:** Rising overall price levels alter the underlying relationship between property features and sale prices.
+## 3. Data Drift Analysis (Weeks 5–8 vs. Training Reference)
+Comparing the shifted production window ($n = 480$) against `X_train_selected.csv` ($n = 1,458$) using **PSI**, **two-sample KS test**, and **Wasserstein distance**:
 
-## 3. Data Drift Analysis (Weeks 5–8 vs. Reference)
+* **Overall Drift Rate:** **6 out of 60 features (10.0%)** flagged as drifted.
+* **Top Drifted Features (cleanly matching the simulated shifts):**
 
-Comparing the shifted production window ($n = 480$) against the training reference ($n = 1,458$) using statistical metrics (**Population Stability Index [PSI]**, **Kolmogorov-Smirnov [KS] test**, and **Wasserstein Distance**) yields the following results:
+| Rank | Feature | PSI | KS Statistic | p-value | Mean Shift (`z`) | Drift |
+| ---: | :--- | ---: | ---: | ---: | ---: | :---: |
+| 1 | `Neighborhood_Median_PricePerSqM` | `1.68722` | `0.3403` | `0.0000` | `+0.5328` | True (Severe) |
+| 2 | `GarageArea` | `0.24729` | `0.2015` | `0.0000` | `+0.3852` | True (Moderate–High) |
+| 3 | `TotalBsmtSF` | `0.23984` | `0.2092` | `0.0000` | `+0.4093` | True (Moderate–High) |
+| 4 | `1stFlrSF` | `0.22892` | `0.1895` | `0.0000` | `+0.4797` | True (Moderate–High) |
+| 5 | `OverallQual` | `0.21571` | `0.2773` | `0.0000` | `+0.4571` | True (Moderate–High) |
+| 6 | `TotRmsAbvGrd` | `0.19865` | `0.1742` | `0.0000` | `-0.1073` | True (Moderate) |
 
-* **Overall Drift Rate:** Statistically significant drift detected in **19 out of 60 features (31.7%)**.
-* **Top Drifting Features:**
-  1. `CentralAir_Y`: PSI = `5.90948` (severe drift)
-  2. `KitchenQual_TA`: PSI = `5.84604` (severe drift)
-  3. `BsmtExposure_No`: PSI = `5.32129` (severe drift)
+---
 
-## 4. Rolling Prediction Error Tracking & Performance Degradation
+## 4. Batch & Sliding-Window Rolling Error Tracking
+Both weekly batch metrics (`module7_batch_error_metrics.csv`) and sliding-window rolling metrics (`window_size = 180`, `step_size = 60`; `module7_rolling_error_metrics.csv`) are now tracked and exported separately:
 
-Prediction accuracy is monitored both per weekly batch and across a rolling window (`window_size = 180`) using **RMSE** and **MAE** (on both `log1p` and dollar scales):
+* **Baseline CV `RMSE_log`:** `0.13922`
+* **Retraining Alert Threshold (`+20%`):** **`0.16706`**
+* **Weekly Batch Trajectory (`RMSE_log`):**
+  * Stationary Weeks 1–4: `0.12867`, `0.14376`, `0.12136`, `0.14725`
+  * Drift Weeks 5–8: `0.14997`, `0.14830`, `0.15263`, **`0.16245`**
+* **Sliding-Window Rolling Trajectory (`n = 180`):**
+  * `rolling_rmse_log` rises steadily from `0.12543–0.14070` (stationary) to **`0.15911`** at `n = 960` (`rolling_rmse_usd`: `$23,991` → **`$39,467`**; `rolling_mae_usd`: `$17,274` → **`$27,669`**).
 
-* **Alert Threshold:** `+20%` degradation relative to the baseline RMSE (`0.15730` $\rightarrow$ **`0.18876`**).
-* **Error Trajectory:**
-  * Batch `rmse_log` values for weeks 1–8 are `0.16353`, `0.15231`, `0.16334`, `0.15170`, `0.17905`, `0.16347`, `0.15399`, and `0.16447`.
-  * The latest batch is **below** the degradation threshold; `rolling_rmse_degradation_exceeded` did not trigger in this simulation.
+---
 
-## 5. Governance & Automated Retraining (Concluding Steps)
+## 5. Governance & Automated Retraining Triggers (`evaluate_retraining_triggers`)
+`evaluate_retraining_triggers()` now evaluates **`rolling_rmse_degradation_exceeded`** using the latest **sliding-window rolling RMSE** (`0.15911`) rather than a single noisy batch:
 
-Using the monitoring utilities imported from `src/monitoring.py`, the workflow concludes with automated governance:
+| Trigger Rule | Observed | Threshold | Status |
+| :--- | ---: | ---: | :---: |
+| `covariate_drift_share_exceeded` | `10.0%` (`6/60`) | `>= 15.0%` | False |
+| `severe_feature_psi_exceeded` | **`1.68722`** | `>= 0.25` | **True** |
+| `rolling_rmse_degradation_exceeded` | `0.15911` (`n=180` rolling) | `>= 0.16706` | False |
+| `new_labeled_volume_ready` | **`960` sales** | `>= 250` | **True** |
 
-1. **Interactive Monitoring Dashboard (`generate_monitoring_dashboard`):** Generates a standalone HTML report visualizing feature distribution shifts, PSI scores, and rolling error trajectories.
-2. **Retraining Triggers (`evaluate_retraining_triggers`):** The simulation recommends retraining because feature drift is `31.7%` (threshold `15%`) and maximum PSI is `5.90948` (threshold `0.25`). The rolling-RMSE trigger remains false; the labeled sample-volume trigger is true (`960` versus a `250` minimum).
+* **Decision:** **`retraining_recommended = True`** (`1` active drift alert: `severe_feature_psi_exceeded`, plus sufficient labeled volume `960 >= 250`).
+* **Recommended Action:** Re-run Modules 3–6 on combined historical + recent closed sales and validate a challenger model before promotion.
 
-The updated drift table, batch metrics, audit JSON, and dashboard are written to `reports/module7_feature_drift_report.csv`, `reports/module7_rolling_error_metrics.csv`, `reports/module7_monitoring_audit.json`, and `reports/module7_monitoring_dashboard.html`.
+---
+
+## 6. Generated Artifacts
+* `reports/module7_feature_drift_report.csv`
+* `reports/module7_batch_error_metrics.csv`
+* `reports/module7_rolling_error_metrics.csv` *(now true 180-sale sliding-window metrics)*
+* `reports/module7_monitoring_audit.json`
+* `reports/module7_monitoring_dashboard.html`
+* `reports/figures/module7_data_drift_analysis.png`
+* `reports/figures/module7_rolling_error_tracking.png`

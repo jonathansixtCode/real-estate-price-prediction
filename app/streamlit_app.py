@@ -33,7 +33,7 @@ def resolve_bundle_path() -> str:
     for cand in candidates:
         if os.path.exists(cand):
             return cand
-    return candidates[0] if candidates else "{bundle_rel_path}"
+    return candidates[0] if candidates else "models/ames_housing_bundle.joblib"
 
 
 BUNDLE_PATH = resolve_bundle_path()
@@ -57,7 +57,7 @@ st.markdown(
 if bundle is None:
     st.error(
         f"Model bundle not found at `{BUNDLE_PATH}`. "
-        "Please run Module 6 (`Module_6_Deployment.ipynb` or `python src/deployment.py`) first."
+        "Please run Module 6 (`6_Model_Deployment.ipynb` or `python src/deployment.py`) first."
     )
     st.stop()
 
@@ -68,17 +68,17 @@ maxs = bundle["feature_maxs"]
 
 priority_candidates = [
     "OverallQual",
-    "Qual_x_TotalSF",
-    "TotalSF",
-    "GrLivArea",
     "Neighborhood_Median_PricePerSqM",
-    "TotalBathrooms",
     "GarageCars",
-    "PropertyAge",
-    "YearsSinceRemodel",
+    "ExterQual",
+    "KitchenQual",
+    "GarageArea",
     "TotalBsmtSF",
-    "Qual_x_GrLivArea",
-    "AmenityProximityScore",
+    "1stFlrSF",
+    "FullBath",
+    "YearRemodAdd",
+    "distance_to_school_km",
+    "InteriorAmenityCount",
 ]
 active_sliders = [f for f in priority_candidates if f in feature_names]
 if len(active_sliders) < 8:

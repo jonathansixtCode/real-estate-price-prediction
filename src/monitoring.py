@@ -36,6 +36,8 @@ except ImportError:
 def compute_psi(expected: np.ndarray, actual: np.ndarray, buckets: int = 10) -> float:
     """
     Compute Population Stability Index (PSI) between a reference distribution and a current sample.
+    Uses discrete category proportions for binary/low-cardinality features (<= 2 unique reference values)
+    and quantile binning for continuous features.
     Standard interpretation:
       - PSI < 0.10: No significant shift
       - 0.10 <= PSI < 0.25: Moderate shift (warning)
@@ -49,6 +51,28 @@ def compute_psi(expected: np.ndarray, actual: np.ndarray, buckets: int = 10) -> 
     if len(expected) == 0 or len(actual) == 0:
         return 0.0
 
+    eps = 1e-6
+    unique_exp = np.unique(expected)
+    if len(unique_exp) <= 10:
+        # Discrete / binary / ordinal feature: compare proportions over exact reference levels
+        unique_all = np.unique(np.concatenate([unique_exp, np.unique(actual)]))
+        if len(unique_all) <= 15:
+            exp_pct = np.array([np.sum(expected == val) / max(len(expected), 1) for val in unique_all], dtype=float)
+            act_pct = np.array([np.sum(actual == val) / max(len(actual), 1) for val in unique_all], dtype=float)
+            exp_pct = np.clip(exp_pct, eps, 1.0)
+            act_pct = np.clip(act_pct, eps, 1.0)
+            psi_val = float(np.sum((act_pct - exp_pct) * np.log(act_pct / exp_pct)))
+            return round(psi_val, 5)
+        # Fallback for continuous-shifted ordinal values: assign each sample to nearest reference level
+        idx_exp = np.argmin(np.abs(expected[:, None] - unique_exp[None, :]), axis=1)
+        idx_act = np.argmin(np.abs(actual[:, None] - unique_exp[None, :]), axis=1)
+        exp_pct = np.array([np.sum(idx_exp == i) / max(len(expected), 1) for i in range(len(unique_exp))], dtype=float)
+        act_pct = np.array([np.sum(idx_act == i) / max(len(actual), 1) for i in range(len(unique_exp))], dtype=float)
+        exp_pct = np.clip(exp_pct, eps, 1.0)
+        act_pct = np.clip(act_pct, eps, 1.0)
+        psi_val = float(np.sum((act_pct - exp_pct) * np.log(act_pct / exp_pct)))
+        return round(psi_val, 5)
+
     quantiles = np.linspace(0, 100, buckets + 1)
     bin_edges = np.unique(np.percentile(expected, quantiles))
     if len(bin_edges) < 3:
@@ -60,7 +84,6 @@ def compute_psi(expected: np.ndarray, actual: np.ndarray, buckets: int = 10) -> 
     exp_counts, _ = np.histogram(expected, bins=bin_edges)
     act_counts, _ = np.histogram(actual, bins=bin_edges)
 
-    eps = 1e-6
     exp_pct = np.clip(exp_counts / max(len(expected), 1), eps, 1.0)
     act_pct = np.clip(act_counts / max(len(actual), 1), eps, 1.0)
 
@@ -156,13 +179,14 @@ def simulate_production_stream(
         idx = rng.choice(len(X_base), size=batch_size, replace=True)
         batch_X = X_base.iloc[idx][feature_names].copy().reset_index(drop=True)
 
-        # Identify continuous vs. binary one-hot features so binary flags remain valid {0, 1}
-        is_binary = {
-            col: set(X_base[col].dropna().unique()).issubset({0.0, 1.0, 0, 1})
+        # Only add small Gaussian jitter to truly continuous features (> 10 unique values)
+        # so binary/ordinal discrete features do not produce artificial PSI spikes
+        is_continuous = {
+            col: X_base[col].dropna().nunique() > 10
             for col in feature_names
         }
         for col in feature_names:
-            if not is_binary[col]:
+            if is_continuous[col]:
                 batch_X[col] = batch_X[col] + rng.normal(0.0, 0.05, size=batch_size)
 
         # Baseline model prediction on incoming features
@@ -261,6 +285,7 @@ def evaluate_retraining_triggers(
     drift_df: pd.DataFrame,
     batch_metrics_df: pd.DataFrame,
     baseline_rmse_log: float,
+    rolling_metrics_df: Optional[pd.DataFrame] = None,
     max_drifted_feature_share: float = 0.15,
     max_psi_threshold: float = 0.25,
     rmse_degradation_factor: float = 1.20,
@@ -268,14 +293,24 @@ def evaluate_retraining_triggers(
 ) -> Dict[str, Any]:
     """
     Evaluate production governance rules to decide whether automated model retraining
-    should be triggered.
+    should be triggered. Uses the latest sliding-window rolling RMSE when provided,
+    otherwise falls back to the latest batch RMSE.
     """
     n_features = max(len(drift_df), 1)
     n_drifted = int(drift_df["drift_detected"].sum()) if not drift_df.empty else 0
     drifted_share = round(n_drifted / n_features, 4)
     max_psi = float(drift_df["psi"].max()) if not drift_df.empty else 0.0
 
-    latest_rmse_log = float(batch_metrics_df["rmse_log"].iloc[-1]) if not batch_metrics_df.empty else baseline_rmse_log
+    if rolling_metrics_df is not None and not rolling_metrics_df.empty:
+        eval_rmse_log = float(rolling_metrics_df["rolling_rmse_log"].iloc[-1])
+        rmse_source = f"Latest rolling window RMSE_log (n={int(rolling_metrics_df['window_size'].iloc[-1])})"
+    elif not batch_metrics_df.empty:
+        eval_rmse_log = float(batch_metrics_df["rmse_log"].iloc[-1])
+        rmse_source = "Latest batch RMSE_log"
+    else:
+        eval_rmse_log = baseline_rmse_log
+        rmse_source = "Baseline RMSE_log"
+
     rmse_threshold = round(baseline_rmse_log * rmse_degradation_factor, 5)
     total_new_sales = int(batch_metrics_df["n_samples"].sum()) if not batch_metrics_df.empty else 0
 
@@ -293,10 +328,10 @@ def evaluate_retraining_triggers(
             "description": f"Maximum feature PSI ({max_psi:.4f}) >= {max_psi_threshold}",
         },
         "rolling_rmse_degradation_exceeded": {
-            "triggered": bool(latest_rmse_log >= rmse_threshold),
-            "observed": round(latest_rmse_log, 5),
+            "triggered": bool(eval_rmse_log >= rmse_threshold),
+            "observed": round(eval_rmse_log, 5),
             "threshold": rmse_threshold,
-            "description": f"Latest batch RMSE_log ({latest_rmse_log:.5f}) >= {rmse_threshold:.5f} (+20% over baseline {baseline_rmse_log:.5f})",
+            "description": f"{rmse_source} ({eval_rmse_log:.5f}) >= {rmse_threshold:.5f} (+20% over baseline {baseline_rmse_log:.5f})",
         },
         "new_labeled_volume_ready": {
             "triggered": bool(total_new_sales >= min_new_labeled_sales),
@@ -463,17 +498,20 @@ def run_monitoring_pipeline(
     trigger_decision = evaluate_retraining_triggers(
         drift_df=drift_df,
         batch_metrics_df=batch_metrics_df,
+        rolling_metrics_df=rolling_metrics_df,
         baseline_rmse_log=baseline_rmse_log,
     )
 
     os.makedirs(report_dir, exist_ok=True)
     drift_csv_path = os.path.join(report_dir, "module7_feature_drift_report.csv")
-    batch_csv_path = os.path.join(report_dir, "module7_rolling_error_metrics.csv")
+    batch_csv_path = os.path.join(report_dir, "module7_batch_error_metrics.csv")
+    rolling_csv_path = os.path.join(report_dir, "module7_rolling_error_metrics.csv")
     audit_json_path = os.path.join(report_dir, "module7_monitoring_audit.json")
     dashboard_html_path = os.path.join(report_dir, "module7_monitoring_dashboard.html")
 
     drift_df.to_csv(drift_csv_path, index=False)
     batch_metrics_df.to_csv(batch_csv_path, index=False)
+    rolling_metrics_df.to_csv(rolling_csv_path, index=False)
 
     dash_info = generate_monitoring_dashboard(
         reference_df=X_train,
@@ -495,6 +533,7 @@ def run_monitoring_pipeline(
         "artifacts": {
             "feature_drift_csv": drift_csv_path,
             "batch_metrics_csv": batch_csv_path,
+            "rolling_metrics_csv": rolling_csv_path,
             "monitoring_dashboard_html": dash_info["dashboard_path"],
             "dashboard_engine": dash_info["engine"],
         },

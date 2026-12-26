@@ -12,6 +12,7 @@ Provides modular functions for:
 from typing import Dict, List, Any
 import os
 import json
+import statistics
 import joblib
 import numpy as np
 import pandas as pd
@@ -37,9 +38,21 @@ except ImportError:
 
 def get_best_estimator(random_state: int = 42) -> Any:
     """
-    Return the top-performing regressor architecture from Module 5 (LightGBM primary,
-    with XGBoost and RandomForest fallbacks).
+    Return the top-performing regressor architecture from Module 5 (XGBoost primary,
+    with LightGBM and RandomForest fallbacks).
     """
+    if HAS_XGB:
+        return XGBRegressor(
+            n_estimators=500,
+            learning_rate=0.03,
+            max_depth=4,
+            subsample=0.8,
+            colsample_bytree=0.8,
+            reg_alpha=0.1,
+            reg_lambda=1.0,
+            random_state=random_state,
+            n_jobs=-1,
+        )
     if HAS_LGBM:
         return LGBMRegressor(
             n_estimators=500,
@@ -53,18 +66,6 @@ def get_best_estimator(random_state: int = 42) -> Any:
             random_state=random_state,
             n_jobs=-1,
             verbose=-1,
-        )
-    if HAS_XGB:
-        return XGBRegressor(
-            n_estimators=500,
-            learning_rate=0.03,
-            max_depth=4,
-            subsample=0.8,
-            colsample_bytree=0.8,
-            reg_alpha=0.1,
-            reg_lambda=1.0,
-            random_state=random_state,
-            n_jobs=-1,
         )
     return RandomForestRegressor(
         n_estimators=300,
@@ -131,7 +132,7 @@ def build_and_save_model_bundle(
 
     bundle_path = os.path.join(artifact_dir, bundle_filename)
     joblib.dump(bundle, bundle_path)
-    reported_bundle_path = os.path.relpath(bundle_path, os.getcwd()).replace(os.sep, "/")
+    reported_bundle_path = os.path.relpath(bundle_path, os.path.abspath(os.path.join(artifact_dir, ".."))).replace(os.sep, "/")
 
     metadata = {
         "bundle_path": reported_bundle_path,
@@ -168,15 +169,18 @@ def predict_with_confidence(
 
     pred_log = float(model.predict(X_row)[0])
 
-    z_map = {0.80: 1.2816, 0.90: 1.6449, 0.95: 1.9600, 0.99: 2.5758}
-    z = z_map.get(round(confidence_level, 2), 1.9600)
+    # Compute exact two-sided normal quantile for any confidence level in (0, 1)
+    cl = float(confidence_level)
+    if not (0.0 < cl < 1.0):
+        raise ValueError(f"confidence_level must be strictly between 0 and 1, got {confidence_level}.")
+    z = float(statistics.NormalDist().inv_cdf(0.5 + cl / 2.0))
 
     lower_log = pred_log - z * std_log
     upper_log = pred_log + z * std_log
 
-    estimate_usd = float(np.expm1(pred_log))
-    lower_usd = float(np.expm1(lower_log))
-    upper_usd = float(np.expm1(upper_log))
+    estimate_usd = float(np.expm1(np.clip(pred_log, a_min=None, a_max=20.0)))
+    lower_usd = float(np.expm1(np.clip(lower_log, a_min=None, a_max=20.0)))
+    upper_usd = float(np.expm1(np.clip(upper_log, a_min=None, a_max=20.0)))
 
     return {
         "estimated_price_usd": round(estimate_usd, 2),
@@ -220,6 +224,7 @@ def write_deployment_files(
         'Run from project root: uvicorn app.api:app --host 0.0.0.0 --port 8000 --reload',
         '"""',
         '',
+        'from contextlib import asynccontextmanager',
         'from typing import Dict',
         'import os',
         'import sys',
@@ -246,27 +251,29 @@ def write_deployment_files(
         '    for cand in candidates:',
         '        if os.path.exists(cand):',
         '            return cand',
-        '    return candidates[0] if candidates else "{bundle_rel_path}"',
+        f'    return candidates[0] if candidates else "{bundle_rel_path}"',
         '',
         '',
         'BUNDLE_PATH = resolve_bundle_path()',
-        '',
-        'app = FastAPI(',
-        '    title="Ames Real Estate Valuation API",',
-        '    description="Predicts residential property sale prices with calibrated confidence intervals.",',
-        '    version="1.0.0",',
-        ')',
-        '',
         'model_bundle = None',
         '',
         '',
-        '@app.on_event("startup")',
-        'def load_model() -> None:',
+        '@asynccontextmanager',
+        'async def lifespan(app: FastAPI):',
         '    global model_bundle',
         '    path = resolve_bundle_path()',
         '    if not os.path.exists(path):',
         '        raise RuntimeError(f"Model bundle not found at {path}. Run Module 6 packaging first.")',
         '    model_bundle = joblib.load(path)',
+        '    yield',
+        '',
+        '',
+        'app = FastAPI(',
+        '    title="Ames Real Estate Valuation API",',
+        '    description="Predicts residential property sale prices with calibrated confidence intervals.",',
+        '    version="1.0.0",',
+        '    lifespan=lifespan,',
+        ')',
         '',
         '',
         'class ValuationRequest(BaseModel):',
@@ -368,7 +375,7 @@ def write_deployment_files(
         '    for cand in candidates:',
         '        if os.path.exists(cand):',
         '            return cand',
-        '    return candidates[0] if candidates else "{bundle_rel_path}"',
+        f'    return candidates[0] if candidates else "{bundle_rel_path}"',
         '',
         '',
         'BUNDLE_PATH = resolve_bundle_path()',
@@ -392,7 +399,7 @@ def write_deployment_files(
         'if bundle is None:',
         '    st.error(',
         '        f"Model bundle not found at `{BUNDLE_PATH}`. "',
-        '        "Please run Module 6 (`Module_6_Deployment.ipynb` or `python src/deployment.py`) first."',
+        '        "Please run Module 6 (`6_Model_Deployment.ipynb` or `python src/deployment.py`) first."',
         '    )',
         '    st.stop()',
         '',
@@ -403,17 +410,17 @@ def write_deployment_files(
         '',
         'priority_candidates = [',
         '    "OverallQual",',
-        '    "Qual_x_TotalSF",',
-        '    "TotalSF",',
-        '    "GrLivArea",',
         '    "Neighborhood_Median_PricePerSqM",',
-        '    "TotalBathrooms",',
         '    "GarageCars",',
-        '    "PropertyAge",',
-        '    "YearsSinceRemodel",',
+        '    "ExterQual",',
+        '    "KitchenQual",',
+        '    "GarageArea",',
         '    "TotalBsmtSF",',
-        '    "Qual_x_GrLivArea",',
-        '    "AmenityProximityScore",',
+        '    "1stFlrSF",',
+        '    "FullBath",',
+        '    "YearRemodAdd",',
+        '    "distance_to_school_km",',
+        '    "InteriorAmenityCount",',
         ']',
         'active_sliders = [f for f in priority_candidates if f in feature_names]',
         'if len(active_sliders) < 8:',
@@ -493,6 +500,7 @@ def write_deployment_files(
         "numpy>=1.26.0",
         "pandas>=2.2.0",
         "scikit-learn>=1.4.0",
+        "xgboost>=2.0.0",
         "lightgbm>=4.3.0",
     ]) + "\n"
     req_path = os.path.join(output_dir_path, "requirements_deploy.txt")
@@ -514,7 +522,7 @@ def write_deployment_files(
         "COPY models/ ./models/",
         f"COPY {relative_output_dir}/ ./{relative_output_dir}/",
         "",
-        "EXPOSE 8000 8501",
+        "EXPOSE 8000",
         "",
         f'CMD ["uvicorn", "{output_module}.api:app", "--host", "0.0.0.0", "--port", "8000"]',
     ]
