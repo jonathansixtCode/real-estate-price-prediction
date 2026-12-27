@@ -25,7 +25,7 @@ To facilitate quick review and grading across all 8 project modules, the table b
 | **3. Deployed Valuation UI (Live Demo)** | Live Web App (Streamlit) | [https://ames-housing-valuation-ui.onrender.com](https://ames-housing-valuation-ui.onrender.com) | Interactive property valuation tool for agents and buyers with real-time price estimates and calibrated confidence ranges (`app/streamlit_app.py`). |
 | **4. Deployed REST API (Live Service)** | Live API (FastAPI) | [https://ames-housing-valuation-api.onrender.com/docs](https://ames-housing-valuation-api.onrender.com/docs)<br>Endpoints: `/health`, `/features`, `/predict` | Containerized FastAPI inference service returning point estimates and continuous 50%–99% confidence intervals (`app/api.py`, configured via `app/render.yaml`). |
 | **5. Model Monitoring & Drift Report** | Notebook & HTML/CSV Reports | [`notebooks/7_Model_Monitoring.ipynb`](./notebooks/7_Model_Monitoring.ipynb)<br>[`reports/module7_monitoring_dashboard.html`](./reports/module7_monitoring_dashboard.html) | Tracks covariate drift (discrete/continuous PSI, KS-test, Wasserstein), batch & sliding-window rolling RMSE/MAE, and automated retraining triggers (`src/monitoring.py`). |
-| **6. Final Report & Presentation Slides** | PDF & PPTX | [`reports/Final Report and Slides/RealEstate_House_Price_Prediction_final_report.pdf`](./reports/Final%20Report%20and%20Slides/RealEstate_House_Price_Prediction_final_report.pdf)<br>[`reports/Final Report and Slides/Real_Estate_Price_Prediction_Presentation.pptx`](./reports/Final%20Report%20and%20Slides/Real_Estate_Price_Prediction_Presentation.pptx) | Executive report and slide deck summarizing methodology, modeling benchmarks, pricing strategy recommendations, and limitations (Module 8). |
+| **6. Final Report & Presentation Slides** | DOCX (→ PDF) & PPTX | [`reports/Final Report and Slides/RealEstate_House_Price_Prediction_final_report.docx`](./reports/Final%20Report%20and%20Slides/RealEstate_House_Price_Prediction_final_report.docx)<br>[`reports/Final Report and Slides/Real_Estate_Price_Prediction_Presentation.pptx`](./reports/Final%20Report%20and%20Slides/Real_Estate_Price_Prediction_Presentation.pptx) | Executive report and slide deck summarizing methodology, modeling benchmarks, pricing strategy recommendations, and limitations (Module 8). |
 | **7. Module Technical Summaries** | Markdown (`.md`) | [`reports/1_summary_...md`](./reports/) – [`reports/7_summary_...md`](./reports/) | Detailed stage-by-stage technical and business documentation for each module. |
 
 *(Note: Because the web services are hosted on Render's free tier, the first HTTP request after a period of inactivity may take ~30–50 seconds while the container spins up.)*
@@ -60,7 +60,7 @@ real-estate-price-prediction/
 │   ├── 6_Model_Deployment.ipynb    # Module 6: Model bundling, local inference & API smoke tests
 │   └── 7_Model_Monitoring.ipynb    # Module 7: Data drift detection, rolling error tracking & triggers
 ├── reports/
-│   ├── Final Report and Slides/          # Final executive report (PDF/DOCX) and slide deck (PPTX/PDF)
+│   ├── Final Report and Slides/          # Final executive report (DOCX) and slide deck (PPTX)
 │   ├── 1_summary_...md – 7_summary_...md # Stage-by-stage technical & business summaries
 │   ├── module5_cv_benchmark.csv          # 6-model 5-fold cross-validation benchmark metrics
 │   ├── module5_residual_diagnostics.json # Residual normality, Breusch-Pagan & bias diagnostics
